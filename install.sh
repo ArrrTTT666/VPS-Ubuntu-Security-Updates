@@ -2,6 +2,28 @@
 # Both payloads must match the release checksums below.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+die() {
+    printf 'Ошибка: %s\n' "$*" >&2
+    exit 1
+}
+
+install_kit() {
+    local offline=''
+    local -a run_as_root=()
+    if [[ $# == 1 && $1 == --offline ]]; then
+        offline=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+    elif [[ $# != 0 ]]; then
+        die 'Использование: bash install.sh [--offline]'
+    fi
+    if (( EUID != 0 )); then
+        command -v sudo >/dev/null || die 'Войдите под root. На этом сервере нет sudo.'
+        run_as_root=(sudo --)
+    fi
+    # Pass a complete script to bash even when the caller uses curl | bash.
+    # sudo closes inherited descriptors, so do not depend on $0 or /dev/fd.
+    "${run_as_root[@]}" /bin/bash -s -- "$offline" <<'VPS_INSTALL'
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 
 readonly revision='main'
@@ -14,17 +36,8 @@ die() {
     exit 1
 }
 
-install_kit() {
-    local offline='' file tool
-    if [[ $# == 1 && $1 == --offline ]]; then
-        offline=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
-    elif [[ $# != 0 ]]; then
-        die 'Использование: bash install.sh [--offline]'
-    fi
-    if (( EUID != 0 )); then
-        command -v sudo >/dev/null || die 'Войдите под root. На этом сервере нет sudo.'
-        exec sudo -- /bin/bash "$0" "$@"
-    fi
+run_installation() {
+    local offline=$1 file tool
     [[ -d /run/systemd/system && $(</proc/1/comm) == systemd ]] ||
         die 'Нужна запущенная Ubuntu Server с systemd.'
     # shellcheck disable=SC1091
@@ -151,9 +164,13 @@ PY
     [[ -x /usr/local/sbin/vps-security && $(command -v vps-security) == /usr/local/sbin/vps-security ]] ||
         die 'Не удалось найти установленную команду vps-security.'
     echo 'Для повторного запуска используйте vps-security (под обычным пользователем — sudo vps-security).'
-    if [[ -t 0 && -t 1 ]]; then
-        exec /usr/local/sbin/vps-security
+    if [[ -t 1 ]] && ( : </dev/tty ) 2>/dev/null; then
+        exec /usr/local/sbin/vps-security </dev/tty
     fi
+}
+
+run_installation "$1"
+VPS_INSTALL
 }
 
 install_kit "$@"
