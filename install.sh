@@ -148,8 +148,6 @@ def install():
                 else:
                     app["atomic"](dest, *previous[dest])
             raise
-    print("Готово. Для настройки автообновлений выберите 15 → 3.")
-    print("SSH, файрвол и расписание обновлений не менялись.")
 
 app = runpy.run_path("vps-security.py")
 try:
@@ -160,12 +158,14 @@ PY
     cd /
     rm -rf -- "$stage"
     trap - EXIT
-    hash -r
-    [[ -x /usr/local/sbin/vps-security && $(command -v vps-security) == /usr/local/sbin/vps-security ]] ||
-        die 'Не удалось найти установленную команду vps-security.'
+    # The installer uses a restricted PATH. Launch the verified file directly.
+    local menu=/usr/local/sbin/vps-security
+    [[ -f "$menu" && -x "$menu" ]] || die "Файл $menu отсутствует или не исполняется."
+    echo 'Готово. Для настройки автообновлений выберите 15 → 3.'
+    echo 'SSH, файрвол и расписание обновлений не менялись.'
     echo 'Для повторного запуска используйте vps-security (под обычным пользователем — sudo vps-security).'
     if [[ -t 1 ]] && ( : </dev/tty ) 2>/dev/null; then
-        exec /usr/local/sbin/vps-security </dev/tty
+        exec "$menu" </dev/tty
     fi
 }
 
