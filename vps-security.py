@@ -26,7 +26,7 @@ import tempfile
 import time
 import zlib
 
-VERSION = "1.2"
+VERSION = "1.2.1"
 APP = Path("/usr/local/sbin/vps-security")
 UPDATES = Path("/usr/local/sbin/vps-updates")
 UPD_SOURCE = Path("/usr/local/lib/vps-security/vps-updates.py")
@@ -1507,9 +1507,10 @@ def updates_menu():
             else:
                 print("Установлена прежняя версия. Для настройки времени обновите её через пункт 3.")
         i = choose("Автообновления Ubuntu", ["Проверить настройки", "Статус и таймеры",
-                   "Установить / обновить из локального файла", "Восстановить работу таймеров",
+                   "Установить / обновить из комплекта", "Восстановить работу таймеров",
                    "Журнал", "Откат к предыдущим настройкам", "Вернуть исходные настройки и убрать программу",
-                   "Восстановить прерванную операцию", "Изменить расписание на этом VPS"])
+                   "Восстановить прерванную операцию", "Изменить расписание на этом VPS",
+                   "Установить из другого файла"])
         if not i:
             return
         if i == 9:
@@ -1523,13 +1524,13 @@ def updates_menu():
                 "-u", "apt-daily-upgrade.service", "-u", "vps-updates-guard.service",
                 "-u", "vps-updates-reboot.service", interactive=True)
             continue
-        program = UPDATES if UPDATES.exists() else UPD_SOURCE
-        if i == 3 or not program.exists():
-            default = Path("/root/vps-updates.py")
-            if not default.exists() and UPD_SOURCE.exists():
-                default = UPD_SOURCE
-            program = Path(ask("Абсолютный путь к доверенному скрипту vps-updates.py от root",
-                               str(default)))
+        program = UPDATES if UPDATES.is_file() else UPD_SOURCE
+        if i == 3:
+            program = UPD_SOURCE
+        if i == 10 or not program.is_file():
+            if i == 10:
+                i = 3
+            program = Path(ask("Путь к доверенному файлу vps-updates.py", "/root/vps-updates.py"))
         trusted_program(program)
         if program != UPDATES and program != UPD_SOURCE:
             digest = hashlib.sha256(program.read_bytes()).hexdigest()

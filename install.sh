@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# VPS-Ubuntu-Security-Updates. The two payloads must come from the same commit.
+# Both payloads must match the release checksums below.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 
-readonly revision='0a9d0d1ca043385424cbb825514b04b7efa29035'
+readonly revision='main'
 readonly base="https://raw.githubusercontent.com/ArrrTTT666/VPS-Ubuntu-Security-Updates/$revision"
-readonly security_sha='6bca74b63789bc5bf8396e6984e2dc272f81694b9dbf545190bcfcb61bf7b914'
+readonly security_sha='c98a04999e65a675afc1363be7c60918e01f1073c6f565be5c883c7919a6af4b'
 readonly updates_sha='f418c0a50c9b5fad475f0477fb32446226f17c1fde4dc0ef2648551dd02032e8'
 
 die() {
@@ -21,16 +21,39 @@ install_kit() {
     elif [[ $# != 0 ]]; then
         die 'Использование: bash install.sh [--offline]'
     fi
-    (( EUID == 0 )) || die 'Запустите установщик от root или через sudo bash.'
-    [[ -x /usr/bin/python3 ]] || die 'Установите системный Python командой apt-get install python3.'
+    if (( EUID != 0 )); then
+        command -v sudo >/dev/null || die 'Войдите под root. На этом сервере нет sudo.'
+        exec sudo -- /bin/bash "$0" "$@"
+    fi
+    [[ -d /run/systemd/system && $(</proc/1/comm) == systemd ]] ||
+        die 'Нужна запущенная Ubuntu Server с systemd.'
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    case "${ID:-}:${VERSION_ID:-}" in
+        ubuntu:22.04|ubuntu:24.04|ubuntu:26.04) ;;
+        *) die 'Поддерживаются Ubuntu Server 22.04, 24.04 и 26.04 LTS.' ;;
+    esac
+    local -a packages=()
+    [[ -x /usr/bin/python3 ]] || packages+=(python3)
+    command -v ss >/dev/null || packages+=(iproute2)
+    command -v sysctl >/dev/null || packages+=(procps)
+    command -v modprobe >/dev/null || packages+=(kmod)
+    command -v ssh-keygen >/dev/null || packages+=(openssh-client)
     if [[ -z "$offline" ]]; then
-        command -v curl >/dev/null || die 'Установите curl и ca-certificates.'
+        command -v curl >/dev/null || packages+=(curl)
+        [[ -s /etc/ssl/certs/ca-certificates.crt ]] || packages+=(ca-certificates)
+    fi
+    if (( ${#packages[@]} )); then
+        [[ -z "$offline" ]] || die "Для автономной установки не хватает пакетов: ${packages[*]}"
+        echo "Устанавливаю недостающие пакеты: ${packages[*]}"
+        (umask 022
+         export DEBIAN_FRONTEND=noninteractive
+         apt-get -o Acquire::Retries=2 update
+         apt-get -y --no-install-recommends --no-remove install "${packages[@]}")
     fi
     for tool in sha256sum mktemp; do
         command -v "$tool" >/dev/null || die "Не найдена команда $tool."
     done
-    [[ -d /run/systemd/system && $(</proc/1/comm) == systemd ]] ||
-        die 'Нужна запущенная Ubuntu Server с systemd.'
     /usr/bin/python3 -I -c '
 import platform, sys
 info = platform.freedesktop_os_release() if sys.version_info >= (3, 10) else {}
@@ -55,7 +78,7 @@ if info.get("ID") != "ubuntu" or info.get("VERSION_ID") not in {"22.04", "24.04"
     # Use the verified application's paths, locking and atomic file operations.
     /usr/bin/python3 -I - <<'PY'
 import fcntl
-import os
+import hashlib
 from pathlib import Path
 import runpy
 import stat
@@ -88,14 +111,17 @@ def install():
                 if st.st_nlink != 1 or st.st_size > 1048576:
                     sys.exit(f"Нестандартный файл {dest}. Установка отменена.")
                 old = dest.read_bytes()
-                if old != data:
+                # Only replace an exact, unmodified copy of the previous release.
+                known = dest == main and hashlib.sha256(old).hexdigest() == (
+                    "6bca74b63789bc5bf8396e6984e2dc272f81694b9dbf545190bcfcb61bf7b914")
+                if old != data and not known:
                     sys.exit(f"В {dest} уже другая версия. Установка отменена, файлы не заменены.")
                 previous[dest] = (old, stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid))
         changed = []
         try:
             for dest, data in programs.items():
                 mode = 0o755 if dest == main else 0o700
-                if previous[dest] and previous[dest][1] == mode:
+                if previous[dest] and previous[dest][:2] == (data, mode):
                     continue
                 changed.append(dest)
                 app["atomic"](dest, data, mode)
@@ -109,11 +135,8 @@ def install():
                 else:
                     app["atomic"](dest, *previous[dest])
             raise
-    print(f"Готово. Для открытия меню выполните {main} от root или sudo vps-security.")
-    print(f"Для автообновлений выберите 15 → 3. Файл уже скачан в {source}.")
-    if os.path.lexists("/root/vps-updates.py"):
-        print("В /root есть другой файл. В пункте 15 → 3 укажите путь из строки выше.")
-    print("Настройки сервера и расписание обновлений не менялись.")
+    print("Готово. Для настройки автообновлений выберите 15 → 3.")
+    print("SSH, файрвол и расписание обновлений не менялись.")
 
 app = runpy.run_path("vps-security.py")
 try:
@@ -121,6 +144,16 @@ try:
 except (OSError, RuntimeError, SyntaxError, app["Problem"]) as error:
     sys.exit(str(error))
 PY
+    cd /
+    rm -rf -- "$stage"
+    trap - EXIT
+    hash -r
+    [[ -x /usr/local/sbin/vps-security && $(command -v vps-security) == /usr/local/sbin/vps-security ]] ||
+        die 'Не удалось найти установленную команду vps-security.'
+    echo 'Для повторного запуска используйте vps-security (под обычным пользователем — sudo vps-security).'
+    if [[ -t 0 && -t 1 ]]; then
+        exec /usr/local/sbin/vps-security
+    fi
 }
 
 install_kit "$@"
