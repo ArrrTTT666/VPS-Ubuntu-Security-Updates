@@ -9,9 +9,9 @@ die() {
 
 install_kit() {
     if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-dumb} != dumb ]]; then
-        printf '\033[1;36mУстановка VPS Security 1.3.7\033[0m\n'
+        printf '\033[1;36mУстановка VPS Security 1.3.8\033[0m\n'
     else
-        echo 'Установка VPS Security 1.3.7'
+        echo 'Установка VPS Security 1.3.8'
     fi
     local offline=''
     local -a run_as_root=()
@@ -33,7 +33,7 @@ umask 077
 
 readonly revision='main'
 readonly base="https://raw.githubusercontent.com/ArrrTTT666/VPS-Ubuntu-Security-Updates/$revision"
-readonly security_sha='56123a9ade510e088b1ed9f4bb8ad561bf77a8b8469581b9680a12fdfa7e3f69'
+readonly security_sha='4e7ea13e137192be97f29729ddb21866b5a43acb4b4302226d9cfe556c592e08'
 readonly updates_sha='437c671867ffc85ca3373f0644f6e01429047c2a12dc01253a0df494e455a6c0'
 
 die() {
@@ -139,7 +139,8 @@ def install():
                            "9e4637ba1383c49afa95f1221b9eac7be70ef91cde5170233ca9e0b39e2ffc9d",
                            "50731e5f40a8db0ce8525b6e2147bef6d091f828718d9c039645f718e890fa55",
                            "4a677bbb98b7063ea864ca930fb87f502bffd63c5b1f6af77e90984a01612215",
-                           "a8557d4af213e9bdd8c4639831d56023c41105910ab3cef3ba0e5c9ee6a0c663"},
+                           "a8557d4af213e9bdd8c4639831d56023c41105910ab3cef3ba0e5c9ee6a0c663",
+                           "56123a9ade510e088b1ed9f4bb8ad561bf77a8b8469581b9680a12fdfa7e3f69"},
                     source: {"f418c0a50c9b5fad475f0477fb32446226f17c1fde4dc0ef2648551dd02032e8",
                              "6e97154926aa2c4026642f9658e5028d1eb918e4d5acf2a26b35f4bebc7364b5",
                              "d859e9dab1819ae5b312e9247d994f6184a4163abbf64ea20f64969089a9e66d"},
@@ -179,7 +180,7 @@ PY
     # The installer uses a restricted PATH. Launch the verified file directly.
     local menu=/usr/local/sbin/vps-security
     [[ -f "$menu" && -x "$menu" ]] || die "Файл $menu отсутствует или не исполняется."
-    echo 'Установка завершена. Автообновления настраиваются отдельно в пункте 16 → 1.'
+    echo 'Установка завершена. Автообновления настраиваются отдельно в пункте 15 → 1.'
     echo 'SSH, файрвол и расписание обновлений не менялись.'
     echo 'Для повторного запуска используйте vps-security (под обычным пользователем — sudo vps-security).'
     if [[ -t 1 ]] && ( : </dev/tty ) 2>/dev/null; then

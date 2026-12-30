@@ -23,11 +23,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import textwrap
 import time
 import zlib
 
-VERSION = "1.3.7"
+VERSION = "1.3.8"
 APP = Path("/usr/local/sbin/vps-security")
 UPDATES = Path("/usr/local/sbin/vps-updates")
 UPD_SOURCE = Path("/usr/local/lib/vps-security/vps-updates.py")
@@ -186,6 +187,8 @@ def gold_heading(title):
 def setup_terminal():
     if not sys.stdin.isatty():
         return
+    # Keep the foreground menu and its children from being suspended with the lock held.
+    signal.signal(signal.SIGTSTP, signal.SIG_IGN)
     locale.setlocale(locale.LC_CTYPE, "C.UTF-8")
     sys.stdin.reconfigure(encoding="utf-8", errors="strict")
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -196,7 +199,6 @@ def setup_terminal():
         readline.parse_and_bind("tab: abort")
     except ImportError:
         # Minimal Python installations can lack the readline extension.
-        import termios
         attr = termios.tcgetattr(sys.stdin)
         attr[0] |= getattr(termios, "IUTF8", 0x4000)  # Linux IUTF8
         termios.tcsetattr(sys.stdin, termios.TCSANOW, attr)
@@ -295,8 +297,8 @@ def choose(title, items, default="0"):
 
 
 def main_menu(items):
-    sections = {1: "Начало работы", 2: "Пользователи и SSH", 7: "Защита и сеть",
-                12: "Проверка и восстановление", 16: "Обновления"}
+    sections = {1: "Начало работы", 2: "Пользователи и SSH", 6: "Защита и сеть",
+                11: "Проверка и восстановление", 15: "Обновления"}
     inner = min(width(), 60) - 4
     rule = "─" * (inner + 2)
     edge = color("│", "36")
@@ -1097,7 +1099,7 @@ def net_apply(s, group, enabled):
     if group not in originals and len(lines) != len(retained):
         legacy = load(ARCHIVE).get("original", {}).get("net", {})
         saved = {k: v for k, v in legacy.items() if net_group(k) == group}
-        check(saved, "Нет исходной копии для прежнего сетевого профиля. Проверьте пункт 15.")
+        check(saved, "Нет исходной копии для прежнего сетевого профиля. Проверьте пункт 14.")
         originals[group] = saved
     if enabled is None:
         check(group in originals, "Утилита ещё не изменяла этот параметр.")
@@ -1395,7 +1397,7 @@ def apply_plan(s, keys=None, fw=None, ping=None, ban=False, net=None, rename=Non
     ports = s["ssh_ports"] if ports_changed else old
     requires_ufw = bool(fw or ping is not None or (ports_changed and shutil.which("ufw") and ufw_on()))
     if old and before.get("ssh_ports") and sorted(before["ssh_ports"]) != old and not ports_changed:
-        check(not ssh, "SSH-порты изменены вне утилиты. Сначала согласуйте их в пункте 5.")
+        check(not ssh, "SSH-порты изменены вне утилиты. Сначала согласуйте их в пункте 4.")
     if ports_changed:
         check_switch(ports, old)
         check(not any(overlaps(r, p) for r in s.get("rules", []) for p in ports),
@@ -1523,7 +1525,7 @@ def finish_pending(s):
         else:
             return False
     else:
-        print(f"Для подтверждения войдите через {new} и откройте меню. Для ручной смены — пункт 5.")
+        print(f"Для подтверждения войдите через {new} и откройте меню. Для ручной смены — пункт 4.")
 
 
 def select_user(preferred, require_sudo):
@@ -1799,6 +1801,64 @@ def available_name(value):
     return name
 
 
+def explain_password(name, sudo):
+    print(color(f"Системный пароль пользователя {name}", "1;36"))
+    if name == "root":
+        print("root — главный администратор сервера.")
+        print("Если хостинг выдал пароль для root, он относится к этой учётной записи.")
+    elif sudo:
+        print(f"При работе через sudo пользователь {name} обычно вводит этот пароль.")
+    else:
+        print(f"Этот пароль используется для входа в систему под именем {name}.")
+    print("Пароль SSH-ключа и настройки SSH не меняются.")
+    print("Если вход по SSH с паролем разрешён, используйте новый пароль.")
+
+
+def run_passwd(name):
+    # passwd owns the terminal and the secret. Reap it before returning to Readline.
+    fd = sys.stdin.fileno()
+    check(os.isatty(fd), "Для ввода пароля нужен интерактивный терминал.")
+    saved = termios.tcgetattr(fd)
+    try:
+        with subprocess.Popen(["/usr/bin/passwd", name]) as child:
+            try:
+                return child.wait()
+            except KeyboardInterrupt:
+                # The foreground child also receives Ctrl+C. Some PAM stacks ignore it.
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+                if child.returncode == 0:
+                    return 0
+                raise
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
+
+
+def set_password(name):
+    while True:
+        print(f"Введите новый пароль для {name}, затем повторите его.")
+        print("При вводе символы не отображаются.")
+        print(color("Для отмены нажмите Ctrl+C.", "1;38;5;221"), flush=True)
+        try:
+            status = run_passwd(name)
+            if status == 0:
+                print(f"Пароль пользователя {name} установлен.")
+                return
+            if status != -signal.SIGINT:
+                print(color(f"Не удалось установить пароль для {name}.", "33"))
+                if yes("Повторить ввод пароля?"):
+                    continue
+        except KeyboardInterrupt:
+            print()
+        print("Ввод пароля отменён.")
+        raise Back
+
+
 def create_account(name="", require_sudo=True):
     if not name:
         name = validated("Имя нового пользователя", available_name)
@@ -1813,14 +1873,15 @@ def create_account(name="", require_sudo=True):
         packages(["sudo"])
     cmd("useradd", "-m", "-U", "-s", "/bin/bash", *(["-G", "sudo"] if sudo else []), name)
     try:
-        print("Задайте локальный пароль. При вводе символы не отображаются.")
-        while cmd("passwd", name, interactive=True, timeout=None, optional=True).returncode:
-            if not yes("Пароль не установлен. Повторить?", True):
-                raise Cancel
+        explain_password(name, sudo)
+        set_password(name)
     except BaseException:
+        print(f"Пользователь {name} уже создан. Пароль можно задать в меню 2 → 3.")
         if sudo:
-            cmd("gpasswd", "-d", name, "sudo", optional=True)
-        print(f"Настройка пользователя {name} прервана. Проверьте пароль и права в пункте 2.")
+            if cmd("gpasswd", "-d", name, "sudo", optional=True).returncode:
+                print(color(f"Не удалось исключить {name} из группы sudo. Проверьте права в пункте 2.", "31"))
+            else:
+                print(f"{name} исключён из группы sudo. Вернуть членство можно в меню 2 → 4.")
         raise
     log(f"Создан пользователь {name} {role}")
     return name
@@ -1831,14 +1892,13 @@ def existing_name(value):
     return value
 
 
-def password():
-    name = validated("Имя для смены локального пароля", existing_name)
+def password(name):
     account(name)
-    if yes(f"Изменить пароль {name}? Вход по SSH не меняется."):
-        cmd("passwd", name, interactive=True, timeout=None)
-        log("Локальный пароль изменён: " + name)
-    else:
+    explain_password(name, admin(name))
+    if not yes(f"Изменить системный пароль пользователя {name}?"):
         return False
+    set_password(name)
+    log("Локальный пароль изменён: " + name)
 
 
 def rename_settings(s, old, new):
@@ -1869,12 +1929,18 @@ def rename_refs(db, old, new):
             rec[0] = base64.b64encode(content.encode()).decode()
 
 
+def has_processes(uid):
+    status = cmd("pgrep", "-u", uid, optional=True).returncode
+    check(status in (0, 1), "Не удалось проверить процессы пользователя.")
+    return status == 0
+
+
 def rename_user(name):
     old = account(name)
     new = validated("Новое имя", available_name)
     check(not out("getent", "passwd", new, optional=True) and not out("getent", "group", new, optional=True),
           "Это имя занято")
-    check(cmd("pgrep", "-u", old.pw_uid, optional=True).returncode == 1,
+    check(not has_processes(old.pw_uid),
           "Есть активные процессы. Завершите сеансы этого пользователя и войдите под другим администратором.")
     print("UID, домашний каталог и имя группы останутся прежними.")
     print("Ссылки на имя в сторонних службах, cron, пути и sudoers нужно проверить отдельно.")
@@ -1899,6 +1965,52 @@ def rename_user(name):
     print("Новый логин:", new)
 
 
+def other_ssh_admin(state, name):
+    blocked = state.get("blocked", [])
+    return any(n != name and n not in blocked and admin(n) for n in state.get("allow", []))
+
+
+def select_account(action):
+    state = load(STATE) if action in (5, 6, 7) else {}
+    blocked = state.get("blocked", [])
+    names = []
+    labels = []
+    for name in users():
+        if name == "root" and action != 3:
+            continue
+        user = account(name)
+        sudo = admin(name)
+        if action == 2 and has_processes(user.pw_uid):
+            continue
+        if action == 4 and sudo:
+            continue
+        if action == 5 and (not sudo or user.pw_gid == grp.getgrnam("sudo").gr_gid):
+            continue
+        if action == 6 and (name in blocked or name not in state.get("allow", [])):
+            continue
+        if action in (5, 6) and not other_ssh_admin(state, name):
+            continue
+        if action == 7 and name not in blocked:
+            continue
+        role = "Главный администратор" if name == "root" else (
+            "Пользователь с правами sudo" if sudo else "Обычный пользователь")
+        names.append(name)
+        labels.append(f"{name} — {role}")
+    if not names:
+        reasons = {
+            2: "Нет пользователей для переименования. Завершите их активные сеансы и процессы.",
+            4: "Нет пользователей, которых можно добавить в sudo.",
+            5: "Нет подходящих участников sudo. Нужен другой администратор с доступом по SSH (пункт 5 главного меню).",
+            6: "Нет подходящих пользователей. Проверьте список доступа и второго администратора в пункте 5 главного меню.",
+            7: "Нет пользователей с блокировкой SSH, установленной этой утилитой.",
+        }
+        raise Problem(reasons.get(action, "Нет подходящих локальных пользователей."))
+    choice = choose("Выберите пользователя", labels)
+    if not choice:
+        raise Back
+    return names[choice - 1]
+
+
 def users_menu():
     while True:
         show_users()
@@ -1916,19 +2028,20 @@ def user_action(i):
         if yes("Сразу настроить доступ по ключам?", True):
             return access_menu(name)
         return
+    name = select_account(i)
     if i == 3:
-        return password()
-    name = validated("Имя существующего пользователя", existing_name)
-    check(name != "root", "Доступ root настраивается в пункте 6")
+        return password(name)
+    check(name != "root", "Доступ root настраивается в пункте 5")
     account(name)
     if i == 2:
         return rename_user(name)
     elif i in (4, 5):
         if i == 5:
-            check(any(n != name and admin(n) for n in load(STATE).get("allow", [])),
-                  "Сначала настройте вход другого администратора через пункт 6")
+            check(other_ssh_admin(load(STATE), name),
+                  "Сначала настройте вход другого администратора через пункт 5")
             check(account(name).pw_gid != grp.getgrnam("sudo").gr_gid, "sudo — основная группа")
-        if yes(f"Изменить членство {name} в sudo?"):
+        question = f"Добавить {name} в группу sudo?" if i == 4 else f"Исключить {name} из группы sudo?"
+        if yes(question):
             cmd("gpasswd", "-a" if i == 4 else "-d", name, "sudo")
             log(f"sudo {name}: {admin(name)}")
             print("Изменения вступят в силу в новых сеансах. Собственные правила sudoers не меняются.")
@@ -1938,15 +2051,16 @@ def user_action(i):
         s = load(STATE)
         blocked = set(s.get("blocked", []))
         if i == 6:
-            check(s.get("allow") and any(n != name and admin(n) for n in s["allow"]),
-                  "Сначала задайте доступ другого администратора в пункте 6")
+            check(name in s.get("allow", []) and other_ssh_admin(s, name),
+                  "Проверьте доступ пользователя и другого администратора в пункте 5.")
             s["allow"] = [n for n in s["allow"] if n != name]
             blocked.add(name)
         else:
-            blocked.discard(name)
-            print("Для допуска к SSH добавьте пользователя в список разрешённых через пункт 6.")
+            check(name in blocked, "Блокировка уже снята.")
+            blocked.remove(name)
+            print("Для допуска к SSH добавьте пользователя в список разрешённых через пункт 5 главного меню.")
         s["blocked"] = sorted(blocked)
-        if yes("Применить?"):
+        if yes(f"Закрыть вход по SSH для {name}?" if i == 6 else f"Снять блокировку SSH для {name}?"):
             apply_plan(s)
         else:
             return False
@@ -2483,7 +2597,7 @@ def summary():
     except (OSError, Problem, ValueError) as exc:
         print(color(f"Неполная сводка. {exc}", "33"))
     if PENDING.exists():
-        print(color("Есть незавершённое изменение. Откройте пункт 15.", "33"))
+        print(color("Есть незавершённое изменение. Откройте пункт 14.", "33"))
 
 
 def events():
@@ -2549,7 +2663,7 @@ def audit():
         findings.append("Нет активной защиты sshd в Fail2ban")
     for key, expected in load(STATE).get("tcp", {}).get("targets", {}).items():
         if kernel_value(key) != expected:
-            findings.append(f"TCP: ожидается {key} = {expected}. Проверьте пункт 11 и файлы sysctl.")
+            findings.append(f"TCP: ожидается {key} = {expected}. Проверьте пункт 10 и файлы sysctl.")
     if shutil.which("docker") and Path("/var/run/docker.sock").exists():
         # Restrict inspection to the server's own daemon.
         docker = cmd("docker", "--host=unix:///var/run/docker.sock", "ps", "--format",
@@ -2593,14 +2707,14 @@ def ping_action(ping):
 
 
 def menu():
-    items = ("Первоначальная настройка", "Пользователи и sudo", "Изменить локальный пароль",
+    items = ("Первоначальная настройка", "Пользователи и sudo",
              "SSH-ключи", "Сменить SSH-порт", "Доступ SSH для root и пользователей",
              "UFW и порты", "Fail2ban", "Ping", "Дополнительная защита", "BBR и очередь TCP",
              "Журнал и перезагрузки", "Аудит без изменений", "Подробные настройки",
              "Резервные копии и восстановление", "Автообновления Ubuntu")
-    actions = {1: full, 3: password, 5: port_action, 12: events, 13: audit, 14: details, 15: backups}
-    submenus = {2: users_menu, 4: keys_menu, 6: access_menu, 7: firewall_menu, 8: f2b_menu,
-                9: ping_menu, 10: extras_menu, 11: bbr_menu, 16: updates_menu}
+    actions = {1: full, 4: port_action, 11: events, 12: audit, 13: details, 14: backups}
+    submenus = {2: users_menu, 3: keys_menu, 5: access_menu, 6: firewall_menu, 7: f2b_menu,
+                8: ping_menu, 9: extras_menu, 10: bbr_menu, 15: updates_menu}
     first = True
     while True:
         try:
@@ -2612,7 +2726,7 @@ def menu():
             if not i:
                 return
             gold_heading(f"Раздел {i} · {items[i - 1]}")
-            check(not PENDING.exists() or i in (12, 13, 14, 15), "Сначала восстановите настройки в пункте 15")
+            check(not PENDING.exists() or i in (11, 12, 13, 14), "Сначала восстановите настройки в пункте 14")
             if i in submenus:
                 submenus[i]()
             else:
@@ -2659,11 +2773,11 @@ def main():
             atomic(APP, Path(__file__).read_text(encoding="utf-8-sig").encode(), 0o755)
             print("Установлено", APP, "· для запуска используйте sudo vps-security")
             return
+        setup_terminal()
         if args.action == "recover":
             check(PENDING.exists(), "Нет незавершённой операции")
             backups()
             return
-        setup_terminal()
         print("Enter — предложенное значение, < — назад, ! — отменить настройку.")
         menu()
 
