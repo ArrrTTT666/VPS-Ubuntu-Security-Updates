@@ -8,7 +8,6 @@ import datetime
 import fcntl
 import grp
 import gzip
-import hashlib
 import ipaddress
 import json
 import locale
@@ -28,10 +27,14 @@ import textwrap
 import time
 import zlib
 
-VERSION = "1.3.3"
+VERSION = "1.3.7"
 APP = Path("/usr/local/sbin/vps-security")
 UPDATES = Path("/usr/local/sbin/vps-updates")
 UPD_SOURCE = Path("/usr/local/lib/vps-security/vps-updates.py")
+UPD_PENDING = Path("/var/lib/vps-updates/transaction.json")
+UPD_BACKUPS = Path("/var/lib/vps-updates/backups.json")
+UPD_SCHEDULE = Path("/etc/vps-updates/schedule.json")
+UPD_LOG = Path("/var/log/vps-updates/events.log")
 APT_LOGS = Path("/var/log/apt")
 LAST_CHECK = Path("/var/lib/vps-updates/last-success")
 REBOOT_REQUIRED = Path("/run/reboot-required")
@@ -41,6 +44,7 @@ ARCHIVE = BASE / "backups.json"
 PENDING = BASE / "transaction.json"
 LOG = BASE / "events.log"
 SSHD = Path("/etc/ssh/sshd_config.d/00-vps-security.conf")
+SSH_RUNTIME = Path("/run/sshd")
 SOCKET = Path("/etc/systemd/system/ssh.socket.d/zz-vps-security.conf")
 JAIL = Path("/etc/fail2ban/jail.d/zz-vps-security.local")
 UFW_SYSCTL = Path("/etc/ufw/sysctl.conf")
@@ -248,6 +252,32 @@ def yes(prompt, default=False):
         print(color("Введите y (да) или n (нет).", "33"))
 
 
+MENU_ERRORS = (Problem, ValueError, OSError, subprocess.SubprocessError)
+
+
+def pause_result(menu=None):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    target = f"в меню «{menu}»" if menu else "в главное меню"
+    print("\n" + color("─" * min(width(), 60), "36"))
+    print(color(f"Нажмите Enter, чтобы вернуться {target}...", "1;36"))
+    input()
+
+
+def menu_action(menu, action, *args):
+    # A declined confirmation returns False. Never wait inside a transaction.
+    try:
+        if action(*args) is False:
+            return
+    except Back:
+        return
+    except MENU_ERRORS as exc:
+        if PENDING.exists():
+            raise
+        print(color(f"Ошибка. {exc}", "31"))
+    pause_result(menu)
+
+
 def read_choice(count, default):
     while True:
         v = ask("Выберите пункт", default)
@@ -266,7 +296,7 @@ def choose(title, items, default="0"):
 
 def main_menu(items):
     sections = {1: "Начало работы", 2: "Пользователи и SSH", 7: "Защита и сеть",
-                11: "Проверка и восстановление", 15: "Обновления и TCP"}
+                12: "Проверка и восстановление", 16: "Обновления"}
     inner = min(width(), 60) - 4
     rule = "─" * (inner + 2)
     edge = color("│", "36")
@@ -505,21 +535,41 @@ def ssh_ports():
     return sorted(ports)
 
 
+def sshd_test(mode, *args):
+    # Stopping ssh.service can remove its runtime directory while ssh.socket stays active.
+    try:
+        info = SSH_RUNTIME.lstat()
+    except FileNotFoundError:
+        cmd("install", "-d", "-m", "0755", SSH_RUNTIME)
+        info = SSH_RUNTIME.lstat()
+    check(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+          f"Проверьте владельца и права каталога {SSH_RUNTIME}.")
+    return out("/usr/sbin/sshd", mode, *args)
+
+
+def check_port(ports, session):
+    # A session may outlive its listener after a restore.
+    return session if session in ports else ports[0]
+
+
 def effective(name=None, port=None):
-    # With socket activation sshd may never have run. -G reads settings without runtime checks.
-    mode = "-G" if not Path("/run/sshd").exists() and socket_mode() else "-T"
-    args = ["/usr/sbin/sshd", mode]
+    # OpenSSH 9.6 needs lport even for a non-user query if Match LocalPort is present.
+    if port is None:
+        port = check_port(ssh_ports(), connection_port())
+    context = f"lport={port}"
     if name:
         fields = os.getenv("SSH_CONNECTION", "").split()
         try:
             ip, local = str(ipaddress.ip_address(fields[0])), str(ipaddress.ip_address(fields[2]))
         except (ValueError, IndexError):
             ip = local = "127.0.0.1"
-        args += ["-C", f"user={name},host={ip},addr={ip},laddr={local},lport={port}"]
+        context = f"user={name},host={ip},addr={ip},laddr={local},{context}"
     result = {}
-    for line in out(*args).splitlines():
+    for line in sshd_test("-T", "-C", context).splitlines():
         key, _, val = line.partition(" ")
         result[key] = (result.get(key, "") + " " + val).strip()
+    check(result.get("permitrootlogin") and result.get("passwordauthentication"),
+          "OpenSSH не вернул полные сведения о доступе.")
     return result
 
 
@@ -586,8 +636,7 @@ def validate_access(s, ports):
 
 
 def reload_ssh(port_change):
-    ssh_runtime()
-    cmd("/usr/sbin/sshd", "-t")
+    sshd_test("-t")
     if port_change:
         cmd("systemctl", "daemon-reload")
     if socket_mode():
@@ -941,16 +990,21 @@ def bbr_apply(s, action):
 
 
 def bbr_menu():
-    s = load(STATE)
-    tcp_summary()
-    print("Алгоритмы ядра:", kernel_value(AVAILABLE) or "нет данных")
-    print("Изменения затрагивают новые TCP-соединения. Ядро не заменяется.")
-    choice = choose("BBR и очередь TCP", ["Включить BBR и выбрать очередь", "Отключить BBR",
-                                         "Вернуть исходные параметры TCP", "Показать очереди интерфейсов"])
+    while True:
+        s = load(STATE)
+        tcp_summary()
+        print("Алгоритмы ядра:", kernel_value(AVAILABLE) or "нет данных")
+        print("Изменения затрагивают новые TCP-соединения. Ядро не заменяется.")
+        choice = choose("BBR и очередь TCP", ["Включить BBR и выбрать очередь", "Отключить BBR",
+                                             "Вернуть исходные параметры TCP", "Показать очереди интерфейсов"])
+        if not choice:
+            return
+        menu_action("BBR и очередь TCP", bbr_action, choice, s)
+
+
+def bbr_action(choice, s):
     if choice == 4:
         show_queues()
-        return
-    if not choice:
         return
     if choice == 1:
         action = fq_prompt()
@@ -964,6 +1018,8 @@ def bbr_menu():
     if yes("Применить изменения TCP?"):
         apply_plan(s, bbr=action)
         tcp_summary()
+    else:
+        return False
 
 
 def show_queues():
@@ -1041,7 +1097,7 @@ def net_apply(s, group, enabled):
     if group not in originals and len(lines) != len(retained):
         legacy = load(ARCHIVE).get("original", {}).get("net", {})
         saved = {k: v for k, v in legacy.items() if net_group(k) == group}
-        check(saved, "Нет исходной копии для прежнего сетевого профиля. Проверьте пункт 14.")
+        check(saved, "Нет исходной копии для прежнего сетевого профиля. Проверьте пункт 15.")
         originals[group] = saved
     if enabled is None:
         check(group in originals, "Утилита ещё не изменяла этот параметр.")
@@ -1102,43 +1158,43 @@ def extras_menu():
         i = choose("Дополнительная защита", items)
         if not i:
             return
-        if i > len(EXTRAS):
-            print("Лимиты попыток, времени входа и три других ограничения вернутся к системным значениям.")
-            if yes("Снять старый профиль SSH?"):
-                s.pop("hard")
-                s.setdefault("x11", False)
-                apply_plan(s)
-            continue
-        group = list(EXTRAS)[i - 1]
-        title, description = EXTRAS[group]
-        print(description)
-        for key, value in live.items():
-            if net_group(key) == group:
-                print(f"  {key} = {value}")
-        labels = ["Включить", "Выключить"] if group == "tcp_syncookies" else ["Разрешить", "Запретить"]
-        labels.append("Вернуть исходную настройку")
-        try:
-            option = choose(title, labels)
-            if not option:
-                continue
-            enabled = {1: True, 2: False, 3: None}[option]
-            if not yes(f"{title} · {labels[option - 1].lower()}?"):
-                continue
-            if group == "x11":
-                if enabled is None:
-                    check("x11" in s or s.get("hard"), "Утилита ещё не меняла X11.")
-                    s.pop("x11", None)
-                    if s.get("hard"):
-                        s["x11"] = None
-                else:
-                    s["x11"] = enabled
-                apply_plan(s)
-            else:
-                apply_plan(s, net=(group, enabled))
-        except Back:
-            continue
-        except Problem as exc:
-            print(color(str(exc), "31"))
+        menu_action("Дополнительная защита", extra_action, i, s, live)
+
+
+def extra_action(i, s, live):
+    if i > len(EXTRAS):
+        print("Лимиты попыток, времени входа и три других ограничения вернутся к системным значениям.")
+        if not yes("Снять старый профиль SSH?"):
+            return False
+        s.pop("hard")
+        s.setdefault("x11", False)
+        apply_plan(s)
+        return
+    group = list(EXTRAS)[i - 1]
+    title, description = EXTRAS[group]
+    print(description)
+    for key, value in live.items():
+        if net_group(key) == group:
+            print(f"  {key} = {value}")
+    labels = ["Включить", "Выключить"] if group == "tcp_syncookies" else ["Разрешить", "Запретить"]
+    labels.append("Вернуть исходную настройку")
+    option = choose(title, labels)
+    if not option:
+        return False
+    enabled = {1: True, 2: False, 3: None}[option]
+    if not yes(f"{title} · {labels[option - 1].lower()}?"):
+        return False
+    if group == "x11":
+        if enabled is None:
+            check("x11" in s or s.get("hard"), "Утилита ещё не меняла X11.")
+            s.pop("x11", None)
+            if s.get("hard"):
+                s["x11"] = None
+        else:
+            s["x11"] = enabled
+        apply_plan(s)
+    else:
+        apply_plan(s, net=(group, enabled))
 
 
 def snapshot(scopes, key_users=(), net_group_name=None):
@@ -1277,17 +1333,25 @@ def backups():
             recover(load(PENDING))
             PENDING.unlink()
             log("Завершён аварийный откат")
-        return
+            print("Состояние до прерванной операции восстановлено.")
+            return
+        return False
     db = load(ARCHIVE)
     if not db:
         print("Резервных копий пока нет")
         return
-    names = list(db)
-    i = choose("Восстановить настройки", [("Исходные" if k == "original" else "Предыдущие") +
-                                       " · " + db[k]["date"] for k in names])
-    if not i:
-        return
-    data = db[names[i-1]]
+    while db:
+        names = list(db)
+        i = choose("Восстановить настройки", [("Исходные" if k == "original" else "Предыдущие") +
+                                             " · " + db[k]["date"] for k in names])
+        if not i:
+            return False
+        menu_action("Восстановить настройки", restore_copy, db[names[i-1]])
+        db = load(ARCHIVE)
+    return False
+
+
+def restore_copy(data):
     validate_snapshot(data)
     print("Разделы:", ", ".join(data["scopes"]), "Ключи:", ", ".join(data["keys"]) or "—")
     print("Это заменит файлы разделов, включая внесённые вручную изменения. SSH-доступ может измениться.")
@@ -1295,6 +1359,8 @@ def backups():
         with changes(data["scopes"], data["keys"]):
             recover(data)
         print("Копия восстановлена")
+    else:
+        return False
 
 
 def packages(names):
@@ -1305,11 +1371,6 @@ def packages(names):
         cmd("apt-get", "-o", "Acquire::Retries=2", "update", timeout=600, interactive=True)
         cmd("apt-get", "install", "-y", "--no-remove", "--no-install-recommends", *missing,
             interactive=True, timeout=None)
-
-
-def ssh_runtime():
-    if not Path("/run/sshd").exists():
-        cmd("install", "-d", "-m", "0755", "/run/sshd")
 
 
 def check_switch(ports, old):
@@ -1345,8 +1406,7 @@ def apply_plan(s, keys=None, fw=None, ping=None, ban=False, net=None, rename=Non
             check(cmd("fail2ban-client", "status", "sshd", optional=True).returncode,
                   "Уже активна сторонняя защита sshd. Сначала настройте Fail2ban через меню.")
     if ssh or keys:
-        ssh_runtime()
-        cmd("/usr/sbin/sshd", "-t")
+        sshd_test("-t")
         if before.get("allow") != s.get("allow") and s.get("allow"):
             for name in s["allow"]:
                 check(key_list(keys[name] if name in keys else lines_for(name)), f"Нет ключа для {name}")
@@ -1381,9 +1441,9 @@ def apply_plan(s, keys=None, fw=None, ping=None, ban=False, net=None, rename=Non
                 SSHD.unlink(missing_ok=True)
             if ports_changed and (socket_mode() or SOCKET.exists()):
                 write(SOCKET, socket_text(ports))
-            cmd("/usr/sbin/sshd", "-t")
+            sshd_test("-t")
             if ports_changed:
-                check(sorted(map(int, effective()["port"].split())) == sorted(ports),
+                check(sorted(map(int, effective(port=ports[0])["port"].split())) == sorted(ports),
                       "Задан дополнительный Port вне утилиты. Проверьте конфигурацию SSH.")
         if ssh or keys:
             validate_access(s, ports)
@@ -1452,7 +1512,7 @@ def enter_port(s):
 def finish_pending(s):
     new = s.get("pending")
     if not new:
-        return
+        return False
     old = sorted(set(s["ssh_ports"]) - {new})
     print(f"Ожидает подтверждения переход на {new}. Прежние порты: {old}")
     if connection_port() == new and new in ssh_ports():
@@ -1460,6 +1520,8 @@ def finish_pending(s):
             s["ssh_ports"] = [new]
             s.pop("pending")
             apply_plan(s)
+        else:
+            return False
     else:
         print(f"Для подтверждения войдите через {new} и откройте меню. Для ручной смены — пункт 5.")
 
@@ -1589,19 +1651,24 @@ def choose_access(s, keys, preferred=""):
             continue
         if selected and set(selected) != set(s.get("allow", [])):
             s["allow"] = selected
-        return
+        return selected
 
 
 def keys_menu():
     name = validated("Имя существующего пользователя", existing_name, "root")
-    lines = lines_for(name)
-    known = key_list(lines)
-    for idx, fp in known.items():
-        print(f"  {idx+1}. {fp}")
-    print("Строки с опциями или ограничениями не изменяются.")
-    option = choose("Управление ключами", ["Добавить", "Заменить один", "Удалить один"])
-    if not option:
-        return
+    while True:
+        lines = lines_for(name)
+        known = key_list(lines)
+        for idx, fp in known.items():
+            print(f"  {idx+1}. {fp}")
+        print("Строки с опциями или ограничениями не изменяются.")
+        option = choose("Управление ключами", ["Добавить", "Заменить один", "Удалить один"])
+        if not option:
+            return
+        menu_action("Управление ключами", key_action, name, lines, known, option)
+
+
+def key_action(name, lines, known, option):
     if option in (2, 3):
         check(known, "Нет доступных ключей. Сначала добавьте ключ.")
 
@@ -1622,6 +1689,8 @@ def keys_menu():
         print(f"{name}: отпечаток ключа: {check_key(lines[-1])}")
     if yes("Применить изменения для " + name + "?"):
         apply_plan(load(STATE), {name: lines})
+    else:
+        return False
 
 
 def parse_rules(ports=(), existing=None, replace=False):
@@ -1649,11 +1718,18 @@ def ban_prompt(s):
 
 
 def f2b_menu():
-    s = load(STATE)
-    if shutil.which("fail2ban-client"):
-        print(out("fail2ban-client", "status", "sshd", optional=True) or "Защита sshd сейчас не активна")
-    opt = choose("Fail2ban", ["Включить / настроить защиту SSH", "Отключить только защиту SSH",
-                            "Снять блокировку с IP", "Проверить конфигурацию и статус"])
+    while True:
+        s = load(STATE)
+        if shutil.which("fail2ban-client"):
+            print(out("fail2ban-client", "status", "sshd", optional=True) or "Защита sshd сейчас не активна")
+        opt = choose("Fail2ban", ["Включить / настроить защиту SSH", "Отключить только защиту SSH",
+                                "Снять блокировку с IP", "Проверить конфигурацию и статус"])
+        if not opt:
+            return
+        menu_action("Fail2ban", f2b_action, opt, s)
+
+
+def f2b_action(opt, s):
     if opt in (1, 2):
         if opt == 1:
             s["ban"] = ban_prompt(s)
@@ -1662,30 +1738,39 @@ def f2b_menu():
             s["ban"]["enabled"] = False
         if yes("Применить параметры Fail2ban?"):
             apply_plan(s, ban=True)
+        else:
+            return False
     elif opt == 3:
         ip = str(validated("IP-адрес", ipaddress.ip_address))
         if yes("Разблокировать " + ip + "?"):
             print(out("fail2ban-client", "set", "sshd", "unbanip", ip))
+        else:
+            return False
     elif opt == 4:
         print(out("fail2ban-client", "-t"))
         print(out("fail2ban-client", "status"))
 
 
 def firewall_menu():
-    s = load(STATE)
-    existing = set(s.get("rules", []))
-    print("Дополнительные порты утилиты:", ", ".join(sorted(existing)) or "—")
-    if shutil.which("ufw"):
-        print(out("ufw", "status", "verbose"))
-        print(out("ufw", "show", "added"))
-    i = choose("UFW", ["Добавить порты", "Закрыть выбранные управляемые порты",
-                        "Заменить список утилиты (введите - для очистки)", "Включить UFW и защитить SSH"])
-    if not i:
-        return
+    while True:
+        s = load(STATE)
+        existing = set(s.get("rules", []))
+        print("Дополнительные порты утилиты:", ", ".join(sorted(existing)) or "—")
+        if shutil.which("ufw"):
+            print(out("ufw", "status", "verbose"))
+            print(out("ufw", "show", "added"))
+        i = choose("UFW", ["Добавить порты", "Закрыть выбранные управляемые порты",
+                            "Заменить список утилиты (введите - для очистки)", "Включить UFW и защитить SSH"])
+        if not i:
+            return
+        menu_action("UFW", firewall_action, i, s, existing)
+
+
+def firewall_action(i, s, existing):
     if i != 4:
         rules = parse_rules(ssh_ports(), existing if i == 2 else None, i == 3)
         if not rules and i != 3:
-            return
+            return False
         wanted = (existing | set(rules)) if i == 1 else (existing - set(rules)) if i == 2 else set(rules)
         s["rules"] = sorted(wanted)
     check(not any(overlaps(r, p) for r in s.get("rules", []) for p in ssh_ports()), "Порты SSH меняются отдельно")
@@ -1695,6 +1780,8 @@ def firewall_menu():
         print("UFW будет включён. Входящие по умолчанию запрещены, исходящие разрешены.")
     if yes("Применить?"):
         apply_plan(s, fw=mode)
+    else:
+        return False
 
 
 def ping_prompt():
@@ -1750,6 +1837,8 @@ def password():
     if yes(f"Изменить пароль {name}? Вход по SSH не меняется."):
         cmd("passwd", name, interactive=True, timeout=None)
         log("Локальный пароль изменён: " + name)
+    else:
+        return False
 
 
 def rename_settings(s, old, new):
@@ -1790,7 +1879,7 @@ def rename_user(name):
     print("UID, домашний каталог и имя группы останутся прежними.")
     print("Ссылки на имя в сторонних службах, cron, пути и sudoers нужно проверить отдельно.")
     if not yes(f"Изменить логин {name} на {new}?"):
-        return
+        return False
     s = load(STATE)
     rename_settings(s, name, new)
     db = load(ARCHIVE)
@@ -1811,24 +1900,29 @@ def rename_user(name):
 
 
 def users_menu():
-    show_users()
-    i = choose("Пользователи", ["Создать пользователя с sudo", "Переименовать", "Изменить пароль",
-                               "Добавить в sudo", "Исключить из sudo", "Закрыть вход по SSH", "Снять блокировку SSH"])
-    if not i:
-        return
+    while True:
+        show_users()
+        i = choose("Пользователи", ["Создать пользователя с sudo", "Переименовать", "Изменить пароль",
+                                   "Добавить в sudo", "Исключить из sudo", "Закрыть вход по SSH", "Снять блокировку SSH"])
+        if not i:
+            return
+        menu_action("Пользователи", user_action, i)
+
+
+def user_action(i):
     if i == 1:
         name = create_account()
+        print(f"Пользователь {name} создан.")
         if yes("Сразу настроить доступ по ключам?", True):
-            access_menu(name)
+            return access_menu(name)
         return
     if i == 3:
-        password()
-        return
+        return password()
     name = validated("Имя существующего пользователя", existing_name)
     check(name != "root", "Доступ root настраивается в пункте 6")
     account(name)
     if i == 2:
-        rename_user(name)
+        return rename_user(name)
     elif i in (4, 5):
         if i == 5:
             check(any(n != name and admin(n) for n in load(STATE).get("allow", [])),
@@ -1838,6 +1932,8 @@ def users_menu():
             cmd("gpasswd", "-a" if i == 4 else "-d", name, "sudo")
             log(f"sudo {name}: {admin(name)}")
             print("Изменения вступят в силу в новых сеансах. Собственные правила sudoers не меняются.")
+        else:
+            return False
     else:
         s = load(STATE)
         blocked = set(s.get("blocked", []))
@@ -1852,17 +1948,28 @@ def users_menu():
         s["blocked"] = sorted(blocked)
         if yes("Применить?"):
             apply_plan(s)
+        else:
+            return False
 
 
 def access_menu(preferred=""):
-    s = load(STATE)
-    keys = {}
-    show_users()
-    choose_access(s, keys, preferred)
+    while True:
+        s = load(STATE)
+        keys = {}
+        show_users()
+        if not choose_access(s, keys, preferred):
+            return False
+        menu_action("Доступ SSH", access_action, s, keys)
+        preferred = ""
+
+
+def access_action(s, keys):
     if not keys and s == load(STATE):
         print("Изменения не требуются.")
     elif yes("Применить правила доступа SSH?"):
         apply_plan(s, keys)
+    else:
+        return False
 
 
 def missing_ufw_rules(wanted, status):
@@ -1898,8 +2005,9 @@ def plan_table(s, keys, fw, ping, ban, selected):
     ports = ssh_ports()
     planned = s["ssh_ports"] if s.get("ssh_ports") != old.get("ssh_ports") else ports
     port_change = planned != ports
-    e = effective()
-    root = root_access(effective("root", connection_port() or ports[0]))
+    port = check_port(ports, connection_port())
+    e = effective(port=port)
+    root = root_access(effective("root", port))
     rows = [("Параметр", "Сейчас", "После")]
 
     def row(label, current, target=None):
@@ -2050,10 +2158,11 @@ def full():
                         print("Проверьте подключение в новом сеансе и работу sudo.")
                 else:
                     print("План не применён.")
+                    return False
                 return
         except Back:
             if not history:
-                return
+                return False
             step = history.pop()
             continue
         history.append(step)
@@ -2076,76 +2185,167 @@ def schedule_api(program):
     return b"SCHEDULE_API = 1" in program.read_bytes().splitlines()
 
 
+def run_updates(program, *args):
+    trusted_program(program)
+    # Older standalone modules return 0 for both success and cancellation.
+    report_cancel = (args in (("schedule",), ("install",)) and
+                     b"MENU_CANCEL = 20" in program.read_bytes().splitlines())
+    if report_cancel:
+        args += ("--report-cancel",)
+    result = cmd("/usr/bin/python3", "-I", program, *args, interactive=True, timeout=None, optional=True)
+    if report_cancel and result.returncode == 20:
+        return False
+    if args == ("status",) and result.returncode == 3:
+        return True  # Completed report with findings already printed.
+    check(not result.returncode, f"vps-updates завершился с кодом {result.returncode}.")
+    return True
+
+
+def updates_choice(title, options):
+    # Keep shortcuts stable even when an action is temporarily unavailable.
+    heading(title)
+    for number, label in options.items():
+        print(f" {number:2}. {label}")
+    print("  0. Назад")
+    while True:
+        value = ask("Выберите пункт", "0")
+        if value == "0" or value in map(str, options):
+            return int(value)
+        print(color("Выберите один из показанных номеров.", "33"))
+
+
+def updates_options():
+    if UPD_PENDING.exists():
+        return {2: "Статус и диагностика", 5: "Журнал", 7: "Восстановить прерванную операцию"}
+    options = {1: "Установить / обновить модуль", 2: "Статус и диагностика"}
+    if UPDATES.is_file():
+        options[3] = "Изменить расписание"
+        options[4] = "Восстановить работу автообновлений"
+    options[5] = "Журнал"
+    if UPDATES.is_file() or UPD_BACKUPS.exists():
+        options[6] = "Резервные копии и восстановление"
+    return options
+
+
+def updates_reader():
+    # The bundled version can display the new UI before the active module is upgraded.
+    program = UPD_SOURCE if UPD_SOURCE.is_file() else UPDATES
+    check(program.is_file(), "Нет файла модуля. Повторите установку VPS Security.")
+    trusted_program(program)
+    check(b"MENU_API = 2" in program.read_bytes().splitlines(),
+          "Обновите комплект VPS Security для новой диагностики.")
+    return program
+
+
 def updates_menu():
+    refresh = True
     while True:
-        try:
-            updates_actions()
-            return
-        except Back:
-            continue
-        except (Problem, OSError, subprocess.SubprocessError) as error:
-            print(color(f"Ошибка автообновлений. {error}", "31"))
-            if not yes("Вернуться к автообновлениям?", True):
-                return
-
-
-def updates_actions():
-    while True:
-        print("\nvps-updates", "установлен" if UPDATES.is_file() else "не установлен")
-        supported = False
-        if UPDATES.is_file():
-            trusted_program(UPDATES)
-            supported = schedule_api(UPDATES)
-            if supported:
-                cmd("/usr/bin/python3", "-I", UPDATES, "show-schedule", interactive=True, optional=True)
-            else:
-                print("Для настройки времени обновите модуль через пункт 3.")
-        i = choose("Автообновления Ubuntu", ["Проверить настройки", "Статус и таймеры",
-                   "Установить / обновить из комплекта", "Восстановить работу таймеров",
-                   "Журнал", "Откат к предыдущим настройкам", "Вернуть исходные настройки и убрать программу",
-                   "Восстановить прерванную операцию", "Изменить расписание на этом VPS",
-                   "Установить из другого файла"])
+        if refresh:
+            try:
+                run_updates(updates_reader(), "overview")
+            except MENU_ERRORS as error:
+                print(color(f"Сводка автообновлений недоступна. {error}", "33"))
+        if UPD_PENDING.exists():
+            print(color("Автообновления: незавершённая операция. Выберите пункт 7.", "1;33"))
+        i = updates_choice("Автообновления Ubuntu", updates_options())
         if not i:
             return
-        if i == 9:
-            if supported:
-                cmd("/usr/bin/python3", "-I", UPDATES, "schedule", interactive=True, timeout=None)
-            else:
-                print("Сначала установите новый vps-updates.py через пункт 3.")
-            continue
-        if i == 5:
-            cmd("journalctl", "--no-pager", "-n", "30", "-u", "apt-daily.service",
-                "-u", "apt-daily-upgrade.service", "-u", "vps-updates-guard.service",
-                "-u", "vps-updates-reboot.service", interactive=True)
-            continue
-        program = UPDATES if UPDATES.is_file() else UPD_SOURCE
-        if i == 3:
-            program = UPD_SOURCE
-        if i == 10 or not program.is_file():
-            if i == 10:
-                i = 3
-            program = Path(ask("Путь к доверенному файлу vps-updates.py", "/root/vps-updates.py"))
-        trusted_program(program)
-        if program != UPDATES and program != UPD_SOURCE:
-            digest = hashlib.sha256(program.read_bytes()).hexdigest()
-            print("SHA256", digest)
-            check(yes("Выполнить этот файл от root?"), "Отменено")
-        args = {1:["check"], 2:["status"], 3:["install"], 4:["install"], 6:["restore","previous"],
-                7:["restore","original"], 8:["recover"]}[i]
-        if i == 4 and schedule_api(program):
-            args.append("--keep-schedule")
-        if i in (3, 4):
-            print(color("При необходимости после обновления сервер перезагрузится в назначенное время.", "33"))
-        questions = {3: "Перейти к настройке автообновлений?", 4: "Восстановить таймеры?",
-                     6: "Вернуть предыдущие настройки?", 7: "Убрать модуль и вернуть исходные настройки?",
-                     8: "Восстановить состояние до прерванной операции?"}
-        if i in questions and not yes(questions[i]):
-            continue
-        if i == 7 and program == UPDATES and not UPD_SOURCE.exists():
-            atomic(UPD_SOURCE, program.read_bytes(), 0o700)
-        cmd("/usr/bin/python3", "-I", program, *args, interactive=True, timeout=None)
-        if i == 3 and program != UPD_SOURCE and UPDATES.is_file() and UPDATES.read_bytes() == program.read_bytes():
-            atomic(UPD_SOURCE, program.read_bytes(), 0o700)
+        menu_action("Автообновления Ubuntu", updates_action, i)
+        refresh = i not in (2, 5)
+
+
+def updates_action(i):
+    check(i in updates_options(), "Состояние модуля изменилось. Проверьте доступные действия.")
+    if i == 2:
+        return run_updates(updates_reader(), "status")
+    if i == 5:
+        return updates_log()
+    if i == 6:
+        return updates_backups()
+    if i == 7:
+        program = UPD_SOURCE if UPD_SOURCE.is_file() else UPDATES
+        check(program.is_file(), "Нет файла модуля. Повторите установку VPS Security.")
+        if not yes("Вернуть состояние до прерванной операции?"):
+            return False
+        return run_updates(program, "recover")
+    if i == 1:
+        check(UPD_SOURCE.is_file(), "Нет файла комплекта. Повторите установку VPS Security.")
+        print(color("При необходимости сервер перезагрузится в назначенное время.", "33"))
+        if not yes("Перейти к настройке автообновлений?"):
+            return False
+        return run_updates(UPD_SOURCE, "install")
+    trusted_program(UPDATES)
+    check(schedule_api(UPDATES), "Сначала обновите модуль через пункт 1.")
+    if i == 3:
+        return run_updates(UPDATES, "schedule")
+    check(i == 4 and UPD_SCHEDULE.is_file(),
+          "Нет сохранённого расписания. Задайте его через пункт 3.")
+    print("Будут восстановлены управляемые файлы и таймеры с сохранённым расписанием.")
+    if not yes("Восстановить работу автообновлений?"):
+        return False
+    return run_updates(UPDATES, "install", "--keep-schedule")
+
+
+def journal_time(value):
+    try:
+        return datetime.datetime.fromisoformat(value).strftime("%d.%m.%Y %H:%M")
+    except (ValueError, TypeError):
+        return value if isinstance(value, str) and value else "дата неизвестна"
+
+
+def updates_system_log():
+    cmd("journalctl", "--no-pager", "-n", "30", "-u", "apt-daily.service",
+        "-u", "apt-daily-upgrade.service", "-u", "vps-updates-guard.service",
+        "-u", "vps-updates-reboot.service", interactive=True)
+
+
+def updates_log():
+    while True:
+        heading("Последние события автообновлений")
+        entries = UPD_LOG.read_text(errors="replace").splitlines()[-20:] if UPD_LOG.is_file() else []
+        if not entries:
+            print("В журнале модуля пока нет записей.")
+        for line in entries:
+            stamp, _, message = line.partition(" ")
+            print(journal_time(stamp), message)
+        if not choose("Журнал", ["Показать подробный журнал systemd"]):
+            return False
+        menu_action("Журнал", updates_system_log)
+
+
+def updates_backups():
+    while True:
+        if UPD_PENDING.exists():
+            return False
+        archive = load(UPD_BACKUPS)
+        check(isinstance(archive, dict), "Не удалось прочитать список резервных копий.")
+        options = {}
+        for number, key, label in ((1, "previous", "Вернуть предыдущие настройки"),
+                                   (2, "original", "Вернуть исходные настройки и удалить модуль")):
+            if key in archive:
+                check(isinstance(archive[key], dict), "Повреждена запись о резервной копии.")
+                options[number] = f"{label} · {journal_time(archive[key].get('date'))}"
+        if not options:
+            print("Резервных копий автообновлений пока нет.")
+            return
+        choice = updates_choice("Резервные копии и восстановление", options)
+        if not choice:
+            return False
+        menu_action("Резервные копии и восстановление", restore_updates, choice)
+
+
+def restore_updates(choice):
+    check(not UPD_PENDING.exists(), "Сначала восстановите прерванную операцию.")
+    program = UPDATES if UPDATES.is_file() else UPD_SOURCE
+    check(program.is_file(), "Нет файла модуля. Повторите установку VPS Security.")
+    trusted_program(program)
+    if choice == 1:
+        if not yes("Вернуть предыдущие настройки автообновлений?"):
+            return False
+        return run_updates(program, "restore", "previous")
+    if not yes("Вернуть исходные настройки и удалить действующий модуль автообновлений?"):
+        return False
+    return run_updates(program, "restore", "original")
 
 
 def apt_upgrade_time():
@@ -2263,10 +2463,11 @@ def summary():
     try:
         ports = ssh_ports()
         session = connection_port()
-        e = effective()
+        port = check_port(ports, session)
+        e = effective(port=port)
         field("Порты SSH", ", ".join(map(str, ports)))
         field("Порт текущего сеанса", session or "локальный / неизвестно")
-        field("Вход root", root_access(effective("root", session or ports[0])))
+        field("Вход root", root_access(effective("root", port)))
         field("Вход по паролю", password_access(e))
         field("Список доступа SSH", access_list(e.get("allowusers", "").split()))
     except (OSError, Problem) as exc:
@@ -2282,7 +2483,7 @@ def summary():
     except (OSError, Problem, ValueError) as exc:
         print(color(f"Неполная сводка. {exc}", "33"))
     if PENDING.exists():
-        print(color("Есть незавершённое изменение. Откройте пункт 14.", "33"))
+        print(color("Есть незавершённое изменение. Откройте пункт 15.", "33"))
 
 
 def events():
@@ -2322,17 +2523,18 @@ def audit():
     heading("Аудит без изменения настроек")
     findings = []
     try:
-        cmd("/usr/sbin/sshd", "-t")
+        sshd_test("-t")
         ports = ssh_ports()
         s = load(STATE)
-        e = effective()
+        port = check_port(ports, connection_port())
+        e = effective(port=port)
         if s.get("ssh_ports") and ports != sorted(s["ssh_ports"]):
             findings.append("Порты SSH отличаются от сохранённой конфигурации")
         if s.get("pending"):
             findings.append("Переход SSH ещё не подтверждён")
         if e.get("passwordauthentication") == "yes" or e.get("kbdinteractiveauthentication") == "yes":
             findings.append("Проверьте парольный или интерактивный вход SSH")
-        if e.get("permitrootlogin") == "yes":
+        if effective("root", port).get("permitrootlogin") == "yes":
             findings.append("Root без отдельного ограничения метода входа")
         validate_access(s, ports)
     except (OSError, Problem) as exc:
@@ -2347,7 +2549,7 @@ def audit():
         findings.append("Нет активной защиты sshd в Fail2ban")
     for key, expected in load(STATE).get("tcp", {}).get("targets", {}).items():
         if kernel_value(key) != expected:
-            findings.append(f"TCP: ожидается {key} = {expected}. Проверьте пункт 16 и файлы sysctl.")
+            findings.append(f"TCP: ожидается {key} = {expected}. Проверьте пункт 11 и файлы sysctl.")
     if shutil.which("docker") and Path("/var/run/docker.sock").exists():
         # Restrict inspection to the server's own daemon.
         docker = cmd("docker", "--host=unix:///var/run/docker.sock", "ps", "--format",
@@ -2365,48 +2567,61 @@ def audit():
     print("Внешняя доступность портов и облачный файрвол не проверяются.")
 
 
+def port_action():
+    s = load(STATE)
+    if s.get("pending") and s["pending"] == connection_port():
+        return finish_pending(s)
+    enter_port(s)
+    if s == load(STATE) or not yes(f"Применить порты SSH {s['ssh_ports']}?"):
+        return False
+    apply_plan(s)
+
+
+def ping_menu():
+    while True:
+        ping = ping_prompt()
+        if ping is None:
+            return
+        menu_action("Входящий ping IPv4 и IPv6", ping_action, ping)
+
+
+def ping_action(ping):
+    if ufw_on() and ping_status() == ("разрешён" if ping else "заблокирован"):
+        print("Изменения не требуются.")
+    else:
+        apply_plan(load(STATE), ping=ping)
+
+
 def menu():
     items = ("Первоначальная настройка", "Пользователи и sudo", "Изменить локальный пароль",
              "SSH-ключи", "Сменить SSH-порт", "Доступ SSH для root и пользователей",
-             "Дополнительная защита", "UFW и порты", "Ping", "Fail2ban", "Журнал и перезагрузки",
-             "Аудит без изменений", "Подробные настройки", "Резервные копии и восстановление",
-             "Автообновления Ubuntu", "BBR и очередь TCP")
+             "UFW и порты", "Fail2ban", "Ping", "Дополнительная защита", "BBR и очередь TCP",
+             "Журнал и перезагрузки", "Аудит без изменений", "Подробные настройки",
+             "Резервные копии и восстановление", "Автообновления Ubuntu")
+    actions = {1: full, 3: password, 5: port_action, 12: events, 13: audit, 14: details, 15: backups}
+    submenus = {2: users_menu, 4: keys_menu, 6: access_menu, 7: firewall_menu, 8: f2b_menu,
+                9: ping_menu, 10: extras_menu, 11: bbr_menu, 16: updates_menu}
     first = True
     while True:
         try:
             summary()
             if first and not PENDING.exists():
                 first = False
-                finish_pending(load(STATE))
+                menu_action(None, finish_pending, load(STATE))
             i = main_menu(items)
             if not i:
                 return
             gold_heading(f"Раздел {i} · {items[i - 1]}")
-            check(not PENDING.exists() or i in (11, 12, 13, 14), "Сначала восстановите настройки в пункте 14")
-            if i == 5:
-                s = load(STATE)
-                if s.get("pending") and s["pending"] == connection_port():
-                    finish_pending(s)
-                else:
-                    enter_port(s)
-                    if s != load(STATE) and yes(f"Применить порты SSH {s['ssh_ports']}?"):
-                        apply_plan(s)
-            elif i == 9:
-                ping = ping_prompt()
-                if ping is not None:
-                    if ufw_on() and ping_status() == ("разрешён" if ping else "заблокирован"):
-                        print("Изменения не требуются.")
-                    else:
-                        apply_plan(load(STATE), ping=ping)
-            elif i == 11:
-                events()
+            check(not PENDING.exists() or i in (12, 13, 14, 15), "Сначала восстановите настройки в пункте 15")
+            if i in submenus:
+                submenus[i]()
             else:
-                {1:full, 2:users_menu, 3:password, 4:keys_menu, 6:access_menu, 7:extras_menu, 8:firewall_menu,
-                 10:f2b_menu, 12:audit, 13:details, 14:backups, 15:updates_menu, 16:bbr_menu}[i]()
+                menu_action(None, actions[i])
         except Back:
             continue
-        except (Problem, ValueError, OSError, subprocess.SubprocessError) as exc:
+        except MENU_ERRORS as exc:
             print(color(f"Ошибка. {exc}", "31"))
+            pause_result()
         except (Cancel, KeyboardInterrupt):
             print(color("\nНастройка отменена.", "33"))
 

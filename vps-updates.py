@@ -5,6 +5,7 @@ import base64
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import locale
 import os
@@ -19,8 +20,14 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
+MENU_API = 2
+PREVIOUS_MODULES = {
+    "6e97154926aa2c4026642f9658e5028d1eb918e4d5acf2a26b35f4bebc7364b5",  # 1.2.0
+    "d859e9dab1819ae5b312e9247d994f6184a4163abbf64ea20f64969089a9e66d",  # 1.2.1
+}
 SCHEDULE_API = 1
+MENU_CANCEL = 20
 APP = Path("/usr/local/sbin/vps-updates")
 STATE = Path("/var/lib/vps-updates")
 SECURITY = Path("/var/lib/vps-security")
@@ -564,7 +571,10 @@ def configure_locked(action, codename, plan):
         PENDING.unlink()
         raise
     PENDING.unlink()
-    log(f"Операция завершена: {action}")
+    messages = {"install": "Настройки автообновлений применены",
+                "previous": "Восстановлены предыдущие настройки автообновлений",
+                "original": "Восстановлены исходные настройки автообновлений"}
+    log(messages[action])
 
 
 def marker(path):
@@ -692,29 +702,157 @@ def reboot():
         (RUNTIME / "success").unlink(missing_ok=True)
 
 
-def report(codename):
-    heading(f"Автообновления {VERSION} · Ubuntu {codename}")
-    plan = load_schedule()
-    show_schedule(plan)
-    print("Установлен unattended-upgrades:", "да" if Path("/usr/bin/unattended-upgrade").exists() else "нет")
-    print("Требуется перезагрузка:", "да" if Path("/run/reboot-required").exists() else "нет")
-    for t in TIMERS:
-        print(t, *timer_state(t))
-    command("systemctl", "list-timers", "--all", "--no-pager", *TIMERS)
-    if BACKUPS.exists():
-        for key, data in json.loads(BACKUPS.read_text()).items():
-            print(f"{key}: {data['date']}")
-    if PENDING.exists():
-        print("Незавершённая операция. Нужен recover.")
-    if APP.exists():
-        print("Отличия от скрипта:", ", ".join(map(str, differences(files()))) or "нет")
-        print("Последняя неделя обычных обновлений:", marker(STATE / "week") or "—")
-        print("Последний успешный цикл:", marker(STATE / "last-success") or "—")
-        print("Дата начала успешного цикла в текущей загрузке:", marker(RUNTIME / "success") or "—")
-        apt_policy(False, codename)
-        apt_policy(True, codename)
+def report_field(label, value):
+    line = f"{label + ':':<24} {value}"
+    print(line if len(line) <= width() else f"{label}: {value}")
+
+
+def overview():
+    installed = APP.is_file()
+    print()
+    report_field("Модуль", "установлен" if installed else "не установлен")
+    if not installed:
+        if not PENDING.exists():
+            print("Для установки выберите пункт 1.")
+        return
+    match = re.search(rb'^VERSION = "([0-9.]+)"$', APP.read_bytes(), re.M)
+    version = match[1].decode() if match else "не определена"
+    report_field("Версия", version + (f" (в комплекте {VERSION})" if version != VERSION else ""))
+    ready = sum(timer_state(t) == ["enabled", "active"] for t in TIMERS)
+    report_field("Таймеры", f"{ready} из 4 активны с автозапуском")
+    if SCHEDULE.is_file():
+        heading("Расписание")
+        show_schedule(load_schedule())
     else:
-        print("Обычные обновления — в первый успешный цикл недели. Часовой пояс сервера не меняется.")
+        print(color("Нет сохранённого расписания. Проверьте настройки в пункте 2.", "33"))
+
+
+def local_date(value):
+    if not value:
+        return "—"
+    date = dt.datetime.fromisoformat(value)
+    return date.strftime("%d.%m.%Y %H:%M" if "T" in value else "%d.%m.%Y")
+
+
+def timer_report(timer, service):
+    enabled, active = timer_state(timer)
+    if enabled.startswith("masked"):
+        state = "Замаскирован"
+    elif active == "failed":
+        state = "Сбой"
+    elif enabled == "disabled":
+        state = "Без автозапуска" if active == "active" else "Отключён"
+    elif enabled != "enabled":
+        state = "Не определён"
+    elif active == "active":
+        state = "Активен"
+    elif active == "inactive":
+        state = "Остановлен"
+    else:
+        state = "Не активен"
+    raw = output("systemctl", "show", "-p", "NextElapseUSecRealtime", "--value", timer)
+    match = re.search(r"\d{4}-(\d\d)-(\d\d) (\d\d:\d\d):\d\d", raw)
+    when = f"{match[2]}.{match[1]} {match[3]}" if match else "—"
+    result = output("systemctl", "show", "-p", "Result", "--value", service)
+    issues = []
+    if state != "Активен":
+        issues.append(f"{timer}: {state.lower()}.")
+    elif not match:
+        issues.append(f"{timer}: не удалось определить следующий запуск.")
+    if result != "success":
+        issues.append(f"{service}: служба завершилась с ошибкой ({result})." if result
+                      else f"{service}: нет данных о результате запуска.")
+    return state, when, issues
+
+
+def report(codename):
+    heading("Статус и диагностика автообновлений")
+    if not APP.is_file():
+        print("Модуль не установлен.")
+        if PENDING.exists():
+            print(color("Обнаружена прерванная операция. Сначала выполните восстановление.", "33"))
+        return
+    errors = []
+    if PENDING.exists():
+        errors.append("Обнаружена незавершённая операция автообновлений.")
+    installed = os.access("/usr/bin/unattended-upgrade", os.X_OK)
+    if not installed:
+        errors.append("Не найдена программа unattended-upgrade.")
+    print("Пакет unattended-upgrades:", "установлен" if installed else "не найден")
+    heading("Таймеры и ближайшие запуски")
+    count = 0
+    labels = ("Проверка таймеров", "Обновление списков", "Установка обновлений", "Перезагрузка")
+    for key, label in zip(ORDER, labels):
+        index = ACTIONS.index(key)
+        try:
+            state, when, issues = timer_report(TIMERS[index], SERVICES[index])
+            errors.extend(issues)
+            count += state == "Активен"
+        except (OSError, RuntimeError) as error:
+            errors.append(f"{TIMERS[index]}: {error}")
+            state, when = "Нет данных", "—"
+        row = f"{label:<21} {state:<15} {when}"
+        if len(row) <= width():
+            print(row)
+        else:
+            print(label)
+            print(f"  {state} · {when}" if len(state + when) + 5 <= width() else f"  {state}\n  {when}")
+
+    heading("Резервные копии")
+    try:
+        archive = json.loads(BACKUPS.read_text()) if BACKUPS.is_file() else {}
+        require(isinstance(archive, dict), "Неверный формат архива.")
+        for key, label in (("original", "Исходная"), ("previous", "Предыдущая")):
+            print(f"{label + ':':<14}", local_date(archive[key]["date"]) if key in archive else "—")
+        if "original" not in archive:
+            errors.append("Нет исходной резервной копии.")
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+        errors.append(f"Не удалось прочитать резервные копии: {error}")
+
+    heading("Результат диагностики")
+    config_errors = []
+    try:
+        require(SCHEDULE.is_file(), "Файл расписания отсутствует.")
+        plan = load_schedule()
+        expected = files(plan)
+        if Path(__file__).resolve() != APP:
+            # The bundled reader may be newer than the running module.
+            current = APP.read_bytes()
+            if hashlib.sha256(current).hexdigest() in PREVIOUS_MODULES:
+                print("Установлена предыдущая версия модуля. Обновление доступно в пункте 1.")
+                expected[APP] = (current, 0o755)
+        changed = differences(expected)
+        if changed:
+            config_errors.append("Отличаются управляемые файлы: " + ", ".join(map(str, changed)))
+        verify_loaded(plan)
+    except (OSError, RuntimeError, ValueError) as error:
+        config_errors.append(str(error))
+    errors.extend(config_errors)
+    report_field("Конфигурация", "требует проверки" if config_errors else "соответствует")
+    report_field("Таймеры", f"{count} из 4 активны с автозапуском")
+    apt_errors = []
+    for weekly, label in ((False, "ежедневная"), (True, "еженедельная")):
+        try:
+            apt_policy(weekly, codename)
+        except (OSError, RuntimeError) as error:
+            apt_errors.append(f"Политика APT ({label}): {error}")
+    errors.extend(apt_errors)
+    report_field("Настройки APT", "требуют проверки" if apt_errors else "в норме")
+    for title, path in (("Последняя успешная проверка", STATE / "last-success"),
+                        ("Начало недели обычных обновлений", STATE / "week"),
+                        ("Цикл после загрузки", RUNTIME / "success")):
+        try:
+            report_field(title, local_date(marker(path)))
+        except (OSError, ValueError) as error:
+            errors.append(f"{title}: {error}")
+    report_field("Требуется перезагрузка", "да" if Path("/run/reboot-required").exists() else "нет")
+    if errors:
+        print(color("\nОбнаружены проблемы:", "1;33"))
+        for issue in errors:
+            print("  •", issue)
+        return False
+    print(color("\nОшибок не обнаружено.", "1;32"))
+    return True
 
 
 def acquire_lock(lock, action):
@@ -739,11 +877,12 @@ def acquire_lock(lock, action):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "install", "status", "schedule", "show-schedule", "restore", "recover",
+    parser.add_argument("action", choices=["check", "install", "status", "schedule", "show-schedule", "overview", "restore", "recover",
                                            "_guard", "_refresh", "_upgrade", "_reboot"],
-                        metavar="{check,install,status,schedule,show-schedule,restore,recover}")
+                        metavar="{check,install,status,schedule,show-schedule,overview,restore,recover}")
     parser.add_argument("--keep-schedule", action="store_true",
                         help="Для install: использовать сохранённые часы или исходные при первой установке.")
+    parser.add_argument("--report-cancel", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("copy", choices=["original", "previous"], nargs="?")
     args = parser.parse_args()
     require(not args.keep_schedule or args.action == "install", "--keep-schedule доступен только с install")
@@ -757,7 +896,11 @@ def main():
     os.umask(0o022)
     codename = os_check()
     if args.action in ("status", "check"):
-        report(codename)
+        if report(codename) is False:
+            sys.exit(3)
+        return
+    if args.action == "overview":
+        overview()
         return
     if args.action == "show-schedule":
         show_schedule(load_schedule())
@@ -775,6 +918,8 @@ def main():
         plan = previous if args.keep_schedule else edit_schedule(previous)
         if plan is None:
             print("Отменено. Настройки не изменены.")
+            if args.report_cancel:
+                sys.exit(MENU_CANCEL)
             return
     private_dir(RUNTIME)
     with (RUNTIME / "lock").open("a") as lock:
