@@ -20,9 +20,10 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 MENU_API = 2
 PREVIOUS_MODULES = {
+    "437c671867ffc85ca3373f0644f6e01429047c2a12dc01253a0df494e455a6c0",  # 1.3.0
     "6e97154926aa2c4026642f9658e5028d1eb918e4d5acf2a26b35f4bebc7364b5",  # 1.2.0
     "d859e9dab1819ae5b312e9247d994f6184a4163abbf64ea20f64969089a9e66d",  # 1.2.1
 }
@@ -718,6 +719,9 @@ def overview():
     match = re.search(rb'^VERSION = "([0-9.]+)"$', APP.read_bytes(), re.M)
     version = match[1].decode() if match else "не определена"
     report_field("Версия", version + (f" (в комплекте {VERSION})" if version != VERSION else ""))
+    if match and len(version.split(".")) == 3 and all(n.isdigit() for n in version.split(".")):
+        if tuple(map(int, VERSION.split("."))) > tuple(map(int, version.split("."))):
+            print(color("Доступна более новая версия VPS Updates. Откройте раздел 16 главного меню.", "1;38;5;221"))
     ready = sum(timer_state(t) == ["enabled", "active"] for t in TIMERS)
     report_field("Таймеры", f"{ready} из 4 активны с автозапуском")
     if SCHEDULE.is_file():
@@ -819,7 +823,7 @@ def report(codename):
             # The bundled reader may be newer than the running module.
             current = APP.read_bytes()
             if hashlib.sha256(current).hexdigest() in PREVIOUS_MODULES:
-                print("Установлена предыдущая версия модуля. Обновление доступно в пункте 1.")
+                print("Установлена предыдущая версия модуля. Для обновления откройте раздел 16 главного меню.")
                 expected[APP] = (current, 0o755)
         changed = differences(expected)
         if changed:

@@ -8,6 +8,8 @@ import datetime
 import fcntl
 import grp
 import gzip
+import hashlib
+import http.client
 import ipaddress
 import json
 import locale
@@ -26,9 +28,14 @@ import tempfile
 import termios
 import textwrap
 import time
+import urllib.request
 import zlib
 
-VERSION = "1.3.8"
+VERSION = "1.4.0"
+RELEASE_URL = "https://raw.githubusercontent.com/ArrrTTT666/VPS-Ubuntu-Security-Updates/main/"
+RELEASE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIErMENfjyNFuIAzaPDCSAl22rdn/6LfoGGOhffmxTgmQ"
+RELEASE_NAMESPACE = "vps-ubuntu-security-updates"
+UPD_RUNTIME = Path("/run/vps-updates")
 APP = Path("/usr/local/sbin/vps-security")
 UPDATES = Path("/usr/local/sbin/vps-updates")
 UPD_SOURCE = Path("/usr/local/lib/vps-security/vps-updates.py")
@@ -2295,6 +2302,242 @@ def trusted_program(path):
     check(path.is_file(), "Нужен обычный файл")
 
 
+def version_number(value):
+    check(isinstance(value, str) and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value),
+          "Неверный номер версии утилиты.")
+    return tuple(map(int, value.split(".")))
+
+
+def program_version(data):
+    versions = re.findall(rb'^VERSION = "([0-9.]+)"$', data, re.M)
+    check(len(versions) == 1, "Не удалось однозначно определить версию программы.")
+    value = versions[0].decode("ascii")
+    version_number(value)
+    return value
+
+
+def installed_version(path):
+    if not path.exists() and not path.is_symlink():
+        return None
+    trusted_program(path)
+    check(path.stat().st_size <= 1048576, f"Нестандартный файл {path}.")
+    return program_version(path.read_bytes())
+
+
+def newer(candidate, installed):
+    return installed is None or version_number(candidate) > version_number(installed)
+
+
+def check_update_state():
+    check(not PENDING.exists(), "Сначала восстановите настройки в пункте 14.")
+    check(not UPD_PENDING.exists(), "Сначала завершите восстановление в пункте 15 → 7.")
+
+
+def check_program_parents(dest):
+    for parent in dest.parents:
+        if parent.exists() or parent.is_symlink():
+            st = parent.lstat()
+            check(stat.S_ISDIR(st.st_mode) and not st.st_uid and not st.st_mode & 0o022,
+                  f"Проверьте владельца и права каталога {parent}.")
+
+
+@contextlib.contextmanager
+def deploy_programs(programs, known):
+    """Called under the menu/installer lock. Keep the originals until startup checks pass."""
+    check_update_state()
+    previous = {}
+    for dest, data in programs.items():
+        check(dest in (APP, UPD_SOURCE, UPDATES), "Неизвестный путь установки.")
+        try:
+            compile(data, str(dest), "exec")
+        except (SyntaxError, ValueError) as exc:
+            raise Problem(f"Не удалось проверить синтаксис {dest.name}: {exc}") from exc
+        check_program_parents(dest)
+        previous[dest] = None
+        if dest.exists() or dest.is_symlink():
+            trusted_program(dest)
+            st = dest.stat()
+            check(st.st_nlink == 1 and st.st_size <= 1048576, f"Нестандартный файл {dest}.")
+            old = dest.read_bytes()
+            check(old == data or hashlib.sha256(old).hexdigest() in known[dest],
+                  f"Неизвестная или изменённая копия {dest}. Обновление отменено.")
+            previous[dest] = (old, stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid))
+    changed = []
+    old_hup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        for dest, data in programs.items():
+            mode = 0o700 if dest == UPD_SOURCE else 0o755
+            if previous[dest] and previous[dest][:2] == (data, mode):
+                continue
+            changed.append(dest)
+            atomic(dest, data, mode)
+            trusted_program(dest)
+            check(dest.read_bytes() == data, f"Ошибка проверки {dest}")
+            cmd("/usr/bin/python3", "-I", dest, "--help", timeout=15)
+        signal.signal(signal.SIGHUP, old_hup)
+        yield
+    except BaseException as error:
+        failed = []
+        for dest in reversed(changed):
+            try:
+                if previous[dest] is None:
+                    dest.unlink(missing_ok=True)
+                else:
+                    atomic(dest, *previous[dest])
+            except (OSError, Problem) as exc:
+                failed.append(f"{dest}: {exc}")
+        if failed:
+            raise Problem("Не удалось полностью вернуть прежние файлы. " + " / ".join(failed)) from error
+        if changed:
+            print("Прежние файлы утилит восстановлены.")
+        raise
+    finally:
+        signal.signal(signal.SIGHUP, old_hup)
+
+
+class NoReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def release_file(filename):
+    limit = 65536 if filename == "version.json" else 1048576
+    check(filename in ("version.json", "vps-security.py", "vps-updates.py"), "Неизвестный файл выпуска.")
+    try:
+        opener = urllib.request.build_opener(NoReleaseRedirect())
+        with opener.open(RELEASE_URL + filename, timeout=15) as response:
+            check(response.geturl() == RELEASE_URL + filename, "Неожиданное перенаправление GitHub.")
+            data = response.read(limit + 1)
+    except (OSError, http.client.HTTPException) as exc:
+        raise Problem(f"Не удалось загрузить {filename} с GitHub. {exc}") from exc
+    check(0 < len(data) <= limit, f"Недопустимый размер файла {filename}.")
+    return data
+
+
+def verified_release(data):
+    try:
+        envelope = json.loads(data)
+        release, signature = envelope["release"], envelope["signature"]
+        message = json.dumps(release, sort_keys=True, separators=(",", ":"))
+        check(isinstance(signature, str) and signature.isascii(), "Некорректная подпись выпуска.")
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise Problem("Не удалось прочитать version.json.") from exc
+    with tempfile.TemporaryDirectory() as folder:
+        signers, sig = Path(folder) / "signers", Path(folder) / "release.sig"
+        signers.write_text("publisher " + RELEASE_KEY + "\n")
+        sig.write_text(signature)
+        test = cmd("/usr/bin/ssh-keygen", "-Y", "verify", "-f", signers, "-I", "publisher",
+                   "-n", RELEASE_NAMESPACE, "-s", sig, data=message, optional=True)
+        check(test.returncode == 0, "Подпись выпуска не подтверждена. Обновление отменено.")
+    check(isinstance(release, dict) and set(release) == {"vps-security", "vps-updates"},
+          "В version.json нет сведений об обеих утилитах.")
+    for spec in release.values():
+        check(isinstance(spec, dict) and isinstance(spec.get("previous"), list), "Неверный формат выпуска.")
+        version_number(spec.get("version"))
+        for digest in [spec.get("sha256"), *spec["previous"]]:
+            check(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest),
+                  "Некорректная контрольная сумма выпуска.")
+    return release
+
+
+def download_program(name, spec):
+    data = release_file(name + ".py")
+    check(hashlib.sha256(data).hexdigest() == spec["sha256"],
+          f"Не совпала SHA256 для {name}. Возможно, публикация ещё не завершена.")
+    check(program_version(data) == spec["version"], f"Версия {name} не совпадает с version.json.")
+    return data
+
+
+def release_options(security, updates, bundled, release):
+    main = newer(release["vps-security"]["version"], security)
+    target = release["vps-updates"]["version"]
+    module = newer(target, updates or bundled) and (not bundled or not newer(bundled, target))
+    options = {}
+    if main and module and updates:
+        options[1] = "Обновить обе утилиты"
+    if main:
+        options[2] = "Обновить VPS Security"
+    if module:
+        options[3] = "Обновить VPS Updates" if updates else "Обновить файл VPS Updates в комплекте"
+    return options
+
+
+@contextlib.contextmanager
+def updates_lock():
+    # Use the same non-inheritable lock as vps-updates. Never wait for the other lock.
+    secure_dir(UPD_RUNTIME)
+    with (UPD_RUNTIME / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Problem("Выполняется задание автообновлений. Повторите позже.") from None
+        yield
+
+
+def apply_release(choice, release, versions):
+    _, updates, bundled = versions
+    check(choice in release_options(*versions, release), "Обновление недоступно.")
+    check_update_state()
+    main = choice in (1, 2)
+    active_module = choice in (1, 3) and updates is not None
+    target = release["vps-updates"]["version"]
+    programs, known = {}, {}
+    # A Security update also refreshes the bundled installer, never activating it.
+    if active_module or choice == 3 or (main and newer(target, bundled)):
+        spec = release["vps-updates"]
+        payload = download_program("vps-updates", spec)
+        if newer(target, bundled):
+            programs[UPD_SOURCE] = payload
+            known[UPD_SOURCE] = spec["previous"]
+        if active_module:
+            programs[UPDATES] = payload
+            known[UPDATES] = spec["previous"]
+    if main:
+        spec = release["vps-security"]
+        programs[APP] = download_program("vps-security", spec)
+        known[APP] = spec["previous"]
+    with updates_lock():
+        check((installed_version(APP), installed_version(UPDATES), installed_version(UPD_SOURCE)) == versions,
+              "Версии на сервере изменились. Откройте раздел 16 заново.")
+        if active_module:
+            check(UPD_SCHEDULE.is_file(), "Нет сохранённого расписания. Проверьте раздел 15.")
+        with deploy_programs(programs, known):
+            if main:
+                print(color("Файлы проверены. Открываю новую версию VPS Security.", "32"), flush=True)
+                # Both flock descriptors are closed on successful exec, never on a failed exec.
+                os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", str(APP)])
+    print(color("Обновление завершено.", "32"))
+
+
+def utilities_menu():
+    check_update_state()
+    print("Проверка обновлений на GitHub…", flush=True)
+    release = verified_release(release_file("version.json"))
+    versions = (installed_version(APP), installed_version(UPDATES), installed_version(UPD_SOURCE))
+    security, updates, bundled = versions
+    check(security == VERSION, "Запустите установленную версию VPS Security.")
+    table([("Утилита", "Установлено", "На GitHub"),
+           ("VPS Security", security, release["vps-security"]["version"]),
+           ("VPS Updates", updates or "не установлен", release["vps-updates"]["version"])])
+    print("VPS Updates в комплекте:", bundled or "нет файла")
+    options = release_options(*versions, release)
+    if not options:
+        print("Более новых версий нет. Понижение версии не выполняется.")
+        return
+    choice = updates_choice("Доступные обновления", options)
+    if not choice:
+        return False
+    if not updates:
+        print("Автообновления Ubuntu не будут включены. Установка модуля доступна в разделе 15.")
+    elif choice == 2:
+        print("Действующая версия VPS Updates не изменится.")
+    else:
+        print("Расписание и состояние таймеров сохранятся.")
+    if not yes(options[choice] + "?"):
+        return False
+    apply_release(choice, release, versions)
+
+
 def schedule_api(program):
     return b"SCHEDULE_API = 1" in program.read_bytes().splitlines()
 
@@ -2331,7 +2574,10 @@ def updates_choice(title, options):
 def updates_options():
     if UPD_PENDING.exists():
         return {2: "Статус и диагностика", 5: "Журнал", 7: "Восстановить прерванную операцию"}
-    options = {1: "Установить / обновить модуль", 2: "Статус и диагностика"}
+    options = {}
+    if not UPDATES.is_file():
+        options[1] = "Установить модуль"
+    options[2] = "Статус и диагностика"
     if UPDATES.is_file():
         options[3] = "Изменить расписание"
         options[4] = "Восстановить работу автообновлений"
@@ -2389,7 +2635,7 @@ def updates_action(i):
             return False
         return run_updates(UPD_SOURCE, "install")
     trusted_program(UPDATES)
-    check(schedule_api(UPDATES), "Сначала обновите модуль через пункт 1.")
+    check(schedule_api(UPDATES), "Сначала обновите модуль через раздел 16 главного меню.")
     if i == 3:
         return run_updates(UPDATES, "schedule")
     check(i == 4 and UPD_SCHEDULE.is_file(),
@@ -2711,8 +2957,9 @@ def menu():
              "SSH-ключи", "Сменить SSH-порт", "Доступ SSH для root и пользователей",
              "UFW и порты", "Fail2ban", "Ping", "Дополнительная защита", "BBR и очередь TCP",
              "Журнал и перезагрузки", "Аудит без изменений", "Подробные настройки",
-             "Резервные копии и восстановление", "Автообновления Ubuntu")
-    actions = {1: full, 4: port_action, 11: events, 12: audit, 13: details, 14: backups}
+             "Резервные копии и восстановление", "Автообновления Ubuntu", "Обновление утилит")
+    actions = {1: full, 4: port_action, 11: events, 12: audit, 13: details, 14: backups,
+               16: utilities_menu}
     submenus = {2: users_menu, 3: keys_menu, 5: access_menu, 6: firewall_menu, 7: f2b_menu,
                 8: ping_menu, 9: extras_menu, 10: bbr_menu, 15: updates_menu}
     first = True

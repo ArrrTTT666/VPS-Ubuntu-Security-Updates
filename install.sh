@@ -9,9 +9,9 @@ die() {
 
 install_kit() {
     if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-dumb} != dumb ]]; then
-        printf '\033[1;36mУстановка VPS Security 1.3.8\033[0m\n'
+        printf '\033[1;36mУстановка VPS Security 1.4.0\033[0m\n'
     else
-        echo 'Установка VPS Security 1.3.8'
+        echo 'Установка VPS Security 1.4.0'
     fi
     local offline=''
     local -a run_as_root=()
@@ -33,8 +33,8 @@ umask 077
 
 readonly revision='main'
 readonly base="https://raw.githubusercontent.com/ArrrTTT666/VPS-Ubuntu-Security-Updates/$revision"
-readonly security_sha='4e7ea13e137192be97f29729ddb21866b5a43acb4b4302226d9cfe556c592e08'
-readonly updates_sha='437c671867ffc85ca3373f0644f6e01429047c2a12dc01253a0df494e455a6c0'
+readonly security_sha='f0386ea424c7e58f2f17ada7f98738bfaec28bb546989393eb99aa65e0d31df7'
+readonly updates_sha='b3de83d2cf113da4f75d1dbe5c360bb5785341e9c70b5b5b6511ddbc9d551a3d'
 
 die() {
     printf 'Ошибка: %s\n' "$*" >&2
@@ -96,77 +96,38 @@ if info.get("ID") != "ubuntu" or info.get("VERSION_ID") not in {"22.04", "24.04"
     # Use the verified application's paths, locking and atomic file operations.
     /usr/bin/python3 -I - <<'PY'
 import fcntl
-import hashlib
 from pathlib import Path
 import runpy
-import stat
 import sys
 
 def install():
     main, source = app["APP"], app["UPD_SOURCE"]
     programs = {source: Path("vps-updates.py").read_bytes(), main: Path("vps-security.py").read_bytes()}
-    previous = {}
-    for dest, data in programs.items():
-        compile(data, str(dest), "exec")
-        for parent in reversed(dest.parents):
-            if parent.exists() or parent.is_symlink():
-                st = parent.lstat()
-                if not stat.S_ISDIR(st.st_mode) or st.st_uid or st.st_mode & 0o022:
-                    sys.exit(f"Проверьте владельца и права каталога {parent}.")
     app["secure_dir"](app["BASE"])
     with (app["BASE"] / "lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("Закройте открытое меню vps-security перед обновлением.")
-        if app["PENDING"].exists():
-            sys.exit("Есть незавершённое изменение. Проверьте vps-security recover.")
-        for dest, data in programs.items():
-            previous[dest] = None
-            if dest.exists() or dest.is_symlink():
-                app["trusted_program"](dest)
-                st = dest.stat()
-                if st.st_nlink != 1 or st.st_size > 1048576:
-                    sys.exit(f"Нестандартный файл {dest}. Установка отменена.")
-                old = dest.read_bytes()
-                # Only replace an exact, unmodified copy of the previous release.
-                releases = {
-                    main: {"6bca74b63789bc5bf8396e6984e2dc272f81694b9dbf545190bcfcb61bf7b914",
-                           "c98a04999e65a675afc1363be7c60918e01f1073c6f565be5c883c7919a6af4b",
-                           "65feee21fe55861136775ded484fefce5c89b3bb6fe8bc06d2f118e0b98cea81",
-                           "4272189657c90f5cc3a3fc273f697667aea430e48ace10bea061a4bc514f7971",
-                           "410c33ee819d8ba0c2d9dbf96f12805e7ca1f5d6770b7fd28bc8a4a789e98851",
-                           "9e4637ba1383c49afa95f1221b9eac7be70ef91cde5170233ca9e0b39e2ffc9d",
-                           "50731e5f40a8db0ce8525b6e2147bef6d091f828718d9c039645f718e890fa55",
-                           "4a677bbb98b7063ea864ca930fb87f502bffd63c5b1f6af77e90984a01612215",
-                           "a8557d4af213e9bdd8c4639831d56023c41105910ab3cef3ba0e5c9ee6a0c663",
-                           "56123a9ade510e088b1ed9f4bb8ad561bf77a8b8469581b9680a12fdfa7e3f69"},
-                    source: {"f418c0a50c9b5fad475f0477fb32446226f17c1fde4dc0ef2648551dd02032e8",
-                             "6e97154926aa2c4026642f9658e5028d1eb918e4d5acf2a26b35f4bebc7364b5",
-                             "d859e9dab1819ae5b312e9247d994f6184a4163abbf64ea20f64969089a9e66d"},
-                }
-                known = hashlib.sha256(old).hexdigest() in releases[dest]
-                if old != data and not known:
-                    sys.exit(f"В {dest} уже другая версия. Установка отменена, файлы не заменены.")
-                previous[dest] = (old, stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid))
-        changed = []
-        try:
-            for dest, data in programs.items():
-                mode = 0o755 if dest == main else 0o700
-                if previous[dest] and previous[dest][:2] == (data, mode):
-                    continue
-                changed.append(dest)
-                app["atomic"](dest, data, mode)
-                app["trusted_program"](dest)
-                if dest.read_bytes() != data:
-                    sys.exit(f"Ошибка проверки {dest}")
-        except BaseException:
-            for dest in reversed(changed):
-                if previous[dest] is None:
-                    dest.unlink(missing_ok=True)
-                else:
-                    app["atomic"](dest, *previous[dest])
-            raise
+        releases = {
+            main: {"6bca74b63789bc5bf8396e6984e2dc272f81694b9dbf545190bcfcb61bf7b914",
+                   "c98a04999e65a675afc1363be7c60918e01f1073c6f565be5c883c7919a6af4b",
+                   "65feee21fe55861136775ded484fefce5c89b3bb6fe8bc06d2f118e0b98cea81",
+                   "4272189657c90f5cc3a3fc273f697667aea430e48ace10bea061a4bc514f7971",
+                   "410c33ee819d8ba0c2d9dbf96f12805e7ca1f5d6770b7fd28bc8a4a789e98851",
+                   "9e4637ba1383c49afa95f1221b9eac7be70ef91cde5170233ca9e0b39e2ffc9d",
+                   "50731e5f40a8db0ce8525b6e2147bef6d091f828718d9c039645f718e890fa55",
+                   "4a677bbb98b7063ea864ca930fb87f502bffd63c5b1f6af77e90984a01612215",
+                   "a8557d4af213e9bdd8c4639831d56023c41105910ab3cef3ba0e5c9ee6a0c663",
+                   "56123a9ade510e088b1ed9f4bb8ad561bf77a8b8469581b9680a12fdfa7e3f69",
+                   "4e7ea13e137192be97f29729ddb21866b5a43acb4b4302226d9cfe556c592e08"},
+            source: {"f418c0a50c9b5fad475f0477fb32446226f17c1fde4dc0ef2648551dd02032e8",
+                     "6e97154926aa2c4026642f9658e5028d1eb918e4d5acf2a26b35f4bebc7364b5",
+                     "d859e9dab1819ae5b312e9247d994f6184a4163abbf64ea20f64969089a9e66d",
+                     "437c671867ffc85ca3373f0644f6e01429047c2a12dc01253a0df494e455a6c0"},
+        }
+        with app["deploy_programs"](programs, releases):
+            pass
 
 app = runpy.run_path("vps-security.py")
 try:
