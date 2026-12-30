@@ -24,10 +24,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import zlib
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 APP = Path("/usr/local/sbin/vps-security")
 UPDATES = Path("/usr/local/sbin/vps-updates")
 UPD_SOURCE = Path("/usr/local/lib/vps-security/vps-updates.py")
@@ -169,11 +170,12 @@ def heading(title):
     print(color("─" * min(width(), 60), "36"))
 
 
-def step_heading(title):
+def gold_heading(title):
     gold = "38;5;221"  # #FFD75F
-    line = color("═" * min(width(), 60), gold)
+    size = min(width(), 60)
+    line = color("═" * size, gold)
     print("\n" + line)
-    print(color(title, "1;" + gold))
+    print(color(textwrap.fill(title, size, break_on_hyphens=False), "1;" + gold))
     print(line)
 
 
@@ -246,21 +248,47 @@ def yes(prompt, default=False):
         print(color("Введите y (да) или n (нет).", "33"))
 
 
-def choose(title, items, default="0"):
-    heading(title)
-    main = title == "Главное меню"
-    sections = {1: "Начало работы", 2: "Пользователи и SSH", 7: "Защита и сеть",
-                11: "Проверка и восстановление", 15: "Обновления и TCP"}
-    for i, item in enumerate(items, 1):
-        if main and i in sections:
-            print(color(sections[i], "1;36"))
-        print(f" {i:2}. {item}")
-    print("  0. Выход" if main else "  0. Назад")
+def read_choice(count, default):
     while True:
         v = ask("Выберите пункт", default)
-        if v in map(str, range(len(items) + 1)):
+        if v in map(str, range(count + 1)):
             return int(v)
-        print(color(f"Введите номер от 0 до {len(items)}.", "33"))
+        print(color(f"Введите номер от 0 до {count}.", "33"))
+
+
+def choose(title, items, default="0"):
+    heading(title)
+    for i, item in enumerate(items, 1):
+        print(f" {i:2}. {item}")
+    print("  0. Назад")
+    return read_choice(len(items), default)
+
+
+def main_menu(items):
+    sections = {1: "Начало работы", 2: "Пользователи и SSH", 7: "Защита и сеть",
+                11: "Проверка и восстановление", 15: "Обновления и TCP"}
+    inner = min(width(), 60) - 4
+    rule = "─" * (inner + 2)
+    edge = color("│", "36")
+
+    def row(label, number=None):
+        prefix = "" if number is None else f"{number:2}. "
+        for line in textwrap.wrap(label, inner, initial_indent=prefix,
+                                  subsequent_indent=" " * len(prefix), break_on_hyphens=False):
+            cell = line.ljust(inner)
+            print(edge, color(cell, "1;36") if number is None else cell, edge)
+
+    print("\n" + color("┌" + rule + "┐", "36"))
+    print(edge, color("ГЛАВНОЕ МЕНЮ".center(inner), "1;36"), edge)
+    for i, item in enumerate(items, 1):
+        if i in sections:
+            print(color("├" + rule + "┤", "36"))
+            row(sections[i])
+        row(item, i)
+    print(color("├" + rule + "┤", "36"))
+    row("Выход", 0)
+    print(color("└" + rule + "┘", "36"))
+    return read_choice(len(items), "0")
 
 
 UNCHANGED = "без изменений"
@@ -1975,7 +2003,7 @@ def full():
     history = []
     step = 0
     while True:
-        step_heading(f"Шаг {step + 1} из {len(titles)} · {titles[step]}")
+        gold_heading(f"Шаг {step + 1} из {len(titles)} · {titles[step]}")
         try:
             if step == 0:
                 show_users()
@@ -2338,6 +2366,11 @@ def audit():
 
 
 def menu():
+    items = ("Первоначальная настройка", "Пользователи и sudo", "Изменить локальный пароль",
+             "SSH-ключи", "Сменить SSH-порт", "Доступ SSH для root и пользователей",
+             "Дополнительная защита", "UFW и порты", "Ping", "Fail2ban", "Журнал и перезагрузки",
+             "Аудит без изменений", "Подробные настройки", "Резервные копии и восстановление",
+             "Автообновления Ubuntu", "BBR и очередь TCP")
     first = True
     while True:
         try:
@@ -2345,14 +2378,10 @@ def menu():
             if first and not PENDING.exists():
                 first = False
                 finish_pending(load(STATE))
-            i = choose("Главное меню", ["Первоначальная настройка", "Пользователи и sudo",
-                       "Изменить локальный пароль", "SSH-ключи", "Сменить SSH-порт",
-                       "Доступ SSH для root и пользователей", "Дополнительная защита", "UFW и порты",
-                       "Ping", "Fail2ban", "Журнал и перезагрузки", "Аудит без изменений",
-                       "Подробные настройки", "Резервные копии и восстановление", "Автообновления Ubuntu",
-                       "BBR и очередь TCP"])
+            i = main_menu(items)
             if not i:
                 return
+            gold_heading(f"Раздел {i} · {items[i - 1]}")
             check(not PENDING.exists() or i in (11, 12, 13, 14), "Сначала восстановите настройки в пункте 14")
             if i == 5:
                 s = load(STATE)
