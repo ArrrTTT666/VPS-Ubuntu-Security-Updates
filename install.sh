@@ -9,9 +9,9 @@ die() {
 
 install_kit() {
     if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-dumb} != dumb ]]; then
-        printf '\033[1;36mУстановка VPS Security 1.3.1\033[0m\n'
+        printf '\033[1;36mУстановка VPS Security 1.3.2\033[0m\n'
     else
-        echo 'Установка VPS Security 1.3.1'
+        echo 'Установка VPS Security 1.3.2'
     fi
     local offline=''
     local -a run_as_root=()
@@ -33,7 +33,7 @@ umask 077
 
 readonly revision='main'
 readonly base="https://raw.githubusercontent.com/ArrrTTT666/VPS-Ubuntu-Security-Updates/$revision"
-readonly security_sha='4272189657c90f5cc3a3fc273f697667aea430e48ace10bea061a4bc514f7971'
+readonly security_sha='410c33ee819d8ba0c2d9dbf96f12805e7ca1f5d6770b7fd28bc8a4a789e98851'
 readonly updates_sha='6e97154926aa2c4026642f9658e5028d1eb918e4d5acf2a26b35f4bebc7364b5'
 
 die() {
@@ -133,7 +133,8 @@ def install():
                 releases = {
                     main: {"6bca74b63789bc5bf8396e6984e2dc272f81694b9dbf545190bcfcb61bf7b914",
                            "c98a04999e65a675afc1363be7c60918e01f1073c6f565be5c883c7919a6af4b",
-                           "65feee21fe55861136775ded484fefce5c89b3bb6fe8bc06d2f118e0b98cea81"},
+                           "65feee21fe55861136775ded484fefce5c89b3bb6fe8bc06d2f118e0b98cea81",
+                           "4272189657c90f5cc3a3fc273f697667aea430e48ace10bea061a4bc514f7971"},
                     source: {"f418c0a50c9b5fad475f0477fb32446226f17c1fde4dc0ef2648551dd02032e8"},
                 }
                 known = hashlib.sha256(old).hexdigest() in releases[dest]

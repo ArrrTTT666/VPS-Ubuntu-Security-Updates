@@ -27,7 +27,7 @@ import tempfile
 import time
 import zlib
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 APP = Path("/usr/local/sbin/vps-security")
 UPDATES = Path("/usr/local/sbin/vps-updates")
 UPD_SOURCE = Path("/usr/local/lib/vps-security/vps-updates.py")
@@ -167,6 +167,14 @@ def width():
 def heading(title):
     print("\n" + color(title, "1;36"))
     print(color("─" * min(width(), 60), "36"))
+
+
+def step_heading(title):
+    gold = "38;5;221"  # #FFD75F
+    line = color("═" * min(width(), 60), gold)
+    print("\n" + line)
+    print(color(title, "1;" + gold))
+    print(line)
 
 
 def setup_terminal():
@@ -1967,7 +1975,7 @@ def full():
     history = []
     step = 0
     while True:
-        heading(f"Шаг {step + 1} из {len(titles)} · {titles[step]}")
+        step_heading(f"Шаг {step + 1} из {len(titles)} · {titles[step]}")
         try:
             if step == 0:
                 show_users()
