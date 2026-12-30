@@ -6,20 +6,24 @@ import contextlib
 import datetime as dt
 import fcntl
 import json
+import locale
 import os
 from pathlib import Path
 import platform
 import re
 import stat
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 SCHEDULE_API = 1
 APP = Path("/usr/local/sbin/vps-updates")
 STATE = Path("/var/lib/vps-updates")
+SECURITY = Path("/var/lib/vps-security")
 RUNTIME = Path("/run/vps-updates")
 LOG = Path("/var/log/vps-updates")
 SYSTEM = Path("/etc/systemd/system")
@@ -103,7 +107,8 @@ def write_json(path, data):
 
 def log(message):
     line = f"{dt.datetime.now().astimezone().isoformat(timespec='seconds')} {message}"
-    print(line, flush=True)
+    with contextlib.suppress(OSError):
+        print(line, flush=True)
     try:
         private_dir(LOG)
         path = LOG / "events.log"
@@ -113,7 +118,8 @@ def log(message):
         with path.open("ab") as f:
             f.write(data)
     except (OSError, RuntimeError) as error:
-        print(f"Журнал недоступен: {error}", file=sys.stderr)
+        with contextlib.suppress(OSError):
+            print(f"Журнал недоступен: {error}", file=sys.stderr)
 
 
 def os_check():
@@ -201,8 +207,56 @@ def show_schedule(plan):
     print(f"  Через {plan['boot_minutes']} мин после загрузки — дополнительная проверка таймеров.")
 
 
+def color(text, code):
+    if sys.stdout.isatty() and os.getenv("TERM") != "dumb" and "NO_COLOR" not in os.environ:
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def width():
+    return max(20, min(88, shutil.get_terminal_size().columns - 1))
+
+
+def heading(title):
+    print("\n" + color(title, "1;36"))
+    print(color("─" * min(width(), 60), "36"))
+
+
+def setup_terminal():
+    if not sys.stdin.isatty():
+        return
+    locale.setlocale(locale.LC_CTYPE, "C.UTF-8")
+    sys.stdin.reconfigure(encoding="utf-8", errors="strict")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        import readline
+        readline.set_auto_history(False)
+        readline.parse_and_bind("set enable-bracketed-paste on")
+        readline.parse_and_bind("tab: abort")
+    except ImportError:
+        # Minimal Python installations can lack the readline extension.
+        import termios
+        attr = termios.tcgetattr(sys.stdin)
+        attr[0] |= getattr(termios, "IUTF8", 0x4000)  # Linux IUTF8
+        termios.tcsetattr(sys.stdin, termios.TCSANOW, attr)
+
+
+def read_answer(label):
+    # Keep ANSI escapes and multi-line labels outside readline's editable line.
+    while True:
+        try:
+            print(color(label, "1"))
+            value = input("  > ")
+            value.encode("utf-8")
+            if any(not c.isprintable() for c in value):
+                raise UnicodeError
+            return value.strip()
+        except UnicodeError:
+            print(color("Не удалось прочитать строку. Повторите ввод в UTF-8.", "31"))
+
+
 def edit_schedule(current):
-    print("Текущее расписание" if SCHEDULE.exists() or APP.exists() else "Предложенное расписание")
+    heading("Текущее расписание" if SCHEDULE.exists() or APP.exists() else "Предложенное расписание")
     show_schedule(current)
     print("ЧЧ:ММ или целый час. Enter — оставить, < — назад, ! — отменить.")
     print("Для перехода через полночь укажите + перед первым временем нового дня, например +00:15.")
@@ -214,12 +268,14 @@ def edit_schedule(current):
         is_boot = i == len(ORDER)
         title = "Через сколько минут после загрузки проверить таймеры" if is_boot else LABELS[i]
         default = str(delay) if is_boot else times[i]
-        value = input(f"{title} [{default}] > ").strip() or default
+        value = read_answer(f"{title} [{default}]") or default
         if value == "!":
             return None
         if value == "<":
             if done:
                 done.pop()
+            else:
+                return None
             continue
         try:
             if not is_boot:
@@ -243,19 +299,20 @@ def edit_schedule(current):
         except (ValueError, RuntimeError) as error:
             print("Исправьте ввод:", error)
             continue
-        print("\nИтоговое расписание")
+        heading("Итоговое расписание")
         show_schedule(plan)
         print("Перезагрузка возможна только при необходимости после успешной установки. "
               "Изменение расписания сбросит разрешение на перезагрузку до следующего успешного цикла.")
         while True:
-            choice = input("Применить? [д] Да, [и] Изменить ещё раз, Enter — отменить > ").strip().lower()
-            if choice in ("д", "да", "y", "yes"):
+            choice = read_answer("Применить расписание? [y/N]  < — изменить").lower()
+            if choice in ("y", "yes"):
                 return plan
-            if choice in ("и", "e", "<"):
+            if choice == "<":
                 done.clear()
                 break
-            if choice in ("", "!", "н", "нет", "n", "no"):
+            if choice in ("", "!", "n", "no"):
                 return None
+            print("Введите y, n или <.")
 
 
 def minute_of_day(now):
@@ -443,6 +500,15 @@ def idle():
 
 
 def configure(action, codename, plan=None):
+    # Once confirmed, complete the transaction even if the SSH terminal closes.
+    old_hup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        configure_locked(action, codename, plan)
+    finally:
+        signal.signal(signal.SIGHUP, old_hup)
+
+
+def configure_locked(action, codename, plan):
     private_dir(STATE)
     if plan is None:
         plan = load_schedule() if action == "install" else decode_schedule(DEFAULTS)
@@ -603,6 +669,17 @@ def reboot():
                 == "inactive", f"Служба {service} не завершилась штатно")
     audit_dpkg()
     with contextlib.ExitStack() as stack:
+        # Do not interrupt an interactive security session or a pending recovery.
+        if (SECURITY / "lock").exists():
+            security_lock = stack.enter_context((SECURITY / "lock").open("rb"))
+            try:
+                fcntl.flock(security_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log("Перезагрузка пропущена. Открыта программа настройки сервера.")
+                return
+        if (SECURITY / "transaction.json").exists():
+            log("Перезагрузка пропущена. Не завершён откат настроек безопасности.")
+            return
         # POSIX locks, not flock: APT and dpkg use fcntl. Never delete their lock files.
         for path in ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock",
                      "/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock"):
@@ -612,10 +689,11 @@ def reboot():
                 "Условия изменились")
         log("Ubuntu запрашивает перезагрузку. Передаю запрос systemd")
         command("systemctl", "--no-block", "reboot")
+        (RUNTIME / "success").unlink(missing_ok=True)
 
 
 def report(codename):
-    print(f"vps-updates {VERSION} | Ubuntu {codename}")
+    heading(f"Автообновления {VERSION} · Ubuntu {codename}")
     plan = load_schedule()
     show_schedule(plan)
     print("Установлен unattended-upgrades:", "да" if Path("/usr/bin/unattended-upgrade").exists() else "нет")
@@ -637,6 +715,26 @@ def report(codename):
         apt_policy(True, codename)
     else:
         print("Обычные обновления — в первый успешный цикл недели. Часовой пояс сервера не меняется.")
+
+
+def acquire_lock(lock, action):
+    # OnBootSec may start the guard immediately after an installation.
+    if action == "_guard":
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return
+    deadline = time.monotonic() + (0 if action.startswith("_") else 30)
+    warned = False
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            require(time.monotonic() < deadline,
+                    "Выполняется другое задание автообновлений. Повторите после его завершения.")
+            if not warned:
+                print("Жду завершения фоновой задачи до 30 секунд…", flush=True)
+                warned = True
+            time.sleep(0.25)
 
 
 def main():
@@ -671,6 +769,8 @@ def main():
         if args.action == "schedule":
             require(APP.is_file() and APP.read_bytes() == Path(__file__).read_bytes(),
                     "Сначала установите эту версию командой install.")
+        if not args.keep_schedule:
+            setup_terminal()
         previous = load_schedule()
         plan = previous if args.keep_schedule else edit_schedule(previous)
         if plan is None:
@@ -678,9 +778,7 @@ def main():
             return
     private_dir(RUNTIME)
     with (RUNTIME / "lock").open("a") as lock:
-        # On an already running host OnBootSec may fire during installation.
-        flags = fcntl.LOCK_EX if args.action == "_guard" else fcntl.LOCK_EX | fcntl.LOCK_NB
-        fcntl.flock(lock, flags)
+        acquire_lock(lock, args.action)
         if args.action.startswith("_"):
             require(Path(__file__).resolve() == APP and BACKUPS.is_file() and not PENDING.exists(),
                     "Задание недоступно без завершённой установки.")
