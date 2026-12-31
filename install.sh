@@ -9,9 +9,9 @@ die() {
 
 install_kit() {
     if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-dumb} != dumb ]]; then
-        printf '\033[1;36mУстановка VPS Security 1.4.0\033[0m\n'
+        printf '\033[1;36mУстановка VPS Security 1.5.0\033[0m\n'
     else
-        echo 'Установка VPS Security 1.4.0'
+        echo 'Установка VPS Security 1.5.0'
     fi
     local offline=''
     local -a run_as_root=()
@@ -33,7 +33,7 @@ umask 077
 
 readonly revision='main'
 readonly base="https://raw.githubusercontent.com/ArrrTTT666/VPS-Ubuntu-Security-Updates/$revision"
-readonly security_sha='f0386ea424c7e58f2f17ada7f98738bfaec28bb546989393eb99aa65e0d31df7'
+readonly security_sha='5a1f0e8cb113c2810e2658ee4adf30a9adf4cfb03ff661f1af82fe5db863fec7'
 readonly updates_sha='b3de83d2cf113da4f75d1dbe5c360bb5785341e9c70b5b5b6511ddbc9d551a3d'
 
 die() {
@@ -110,7 +110,8 @@ def install():
         except BlockingIOError:
             sys.exit("Закройте открытое меню vps-security перед обновлением.")
         releases = {
-            main: {"6bca74b63789bc5bf8396e6984e2dc272f81694b9dbf545190bcfcb61bf7b914",
+            main: {"f0386ea424c7e58f2f17ada7f98738bfaec28bb546989393eb99aa65e0d31df7",
+                   "6bca74b63789bc5bf8396e6984e2dc272f81694b9dbf545190bcfcb61bf7b914",
                    "c98a04999e65a675afc1363be7c60918e01f1073c6f565be5c883c7919a6af4b",
                    "65feee21fe55861136775ded484fefce5c89b3bb6fe8bc06d2f118e0b98cea81",
                    "4272189657c90f5cc3a3fc273f697667aea430e48ace10bea061a4bc514f7971",
@@ -143,7 +144,7 @@ PY
     [[ -f "$menu" && -x "$menu" ]] || die "Файл $menu отсутствует или не исполняется."
     echo 'Установка завершена. Автообновления настраиваются отдельно в пункте 15 → 1.'
     echo 'SSH, файрвол и расписание обновлений не менялись.'
-    echo 'Для повторного запуска используйте vps-security (под обычным пользователем — sudo vps-security).'
+    echo 'Для повторного запуска используйте vps-security (для пользователя с правами sudo — sudo vps-security).'
     if [[ -t 1 ]] && ( : </dev/tty ) 2>/dev/null; then
         exec "$menu" </dev/tty
     fi

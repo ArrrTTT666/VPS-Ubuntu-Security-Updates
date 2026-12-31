@@ -1,8 +1,8 @@
 {
   "release": {
     "vps-security": {
-      "version": "1.4.0",
-      "sha256": "f0386ea424c7e58f2f17ada7f98738bfaec28bb546989393eb99aa65e0d31df7",
+      "version": "1.5.0",
+      "sha256": "5a1f0e8cb113c2810e2658ee4adf30a9adf4cfb03ff661f1af82fe5db863fec7",
       "previous": [
         "410c33ee819d8ba0c2d9dbf96f12805e7ca1f5d6770b7fd28bc8a4a789e98851",
         "4272189657c90f5cc3a3fc273f697667aea430e48ace10bea061a4bc514f7971",
@@ -14,7 +14,8 @@
         "6bca74b63789bc5bf8396e6984e2dc272f81694b9dbf545190bcfcb61bf7b914",
         "9e4637ba1383c49afa95f1221b9eac7be70ef91cde5170233ca9e0b39e2ffc9d",
         "a8557d4af213e9bdd8c4639831d56023c41105910ab3cef3ba0e5c9ee6a0c663",
-        "c98a04999e65a675afc1363be7c60918e01f1073c6f565be5c883c7919a6af4b"
+        "c98a04999e65a675afc1363be7c60918e01f1073c6f565be5c883c7919a6af4b",
+        "f0386ea424c7e58f2f17ada7f98738bfaec28bb546989393eb99aa65e0d31df7"
       ]
     },
     "vps-updates": {
@@ -28,5 +29,5 @@
       ]
     }
   },
-  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgSswQ1+PI0W4gDNo8MJICXbat2f\n/ot+gYY6F9+bFOCZAAAAAbdnBzLXVidW50dS1zZWN1cml0eS11cGRhdGVzAAAAAAAAAAZz\naGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQHdL6EjfWC1nK79G7tuN/+MDY2/8kzCTML\nwVUw7L0yx5MBKMwCGKeAMFN4vDMbOCuhCANduza5rLETpg0+MYNQ4=\n-----END SSH SIGNATURE-----\n"
+  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgSswQ1+PI0W4gDNo8MJICXbat2f\n/ot+gYY6F9+bFOCZAAAAAbdnBzLXVidW50dS1zZWN1cml0eS11cGRhdGVzAAAAAAAAAAZz\naGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQEJMjzDWpwZEqRVHZOQPhsJHakzgrk1mFc\n9pv79zV+L5lGl+/+NjLLo0SPYXonAqvEhWvhuBIEzleb+XH6x46w4=\n-----END SSH SIGNATURE-----\n"
 }

@@ -31,7 +31,7 @@ import time
 import urllib.request
 import zlib
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 RELEASE_URL = "https://raw.githubusercontent.com/ArrrTTT666/VPS-Ubuntu-Security-Updates/main/"
 RELEASE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIErMENfjyNFuIAzaPDCSAl22rdn/6LfoGGOhffmxTgmQ"
 RELEASE_NAMESPACE = "vps-ubuntu-security-updates"
@@ -337,7 +337,7 @@ def table(rows, *, changes=False):
     size = width()
     columns = [max(len(v) for v in column) for column in zip(*rows)]
     for index, row in enumerate(rows):
-        if sum(columns) + 4 <= size:
+        if sum(columns) + 2 * (len(columns) - 1) <= size:
             line = "  ".join(v.ljust(n) for v, n in zip(row, columns)).rstrip()
             if not index:
                 print(color(line, "1;36"))
@@ -382,14 +382,19 @@ def admin(name):
 
 def users():
     local = {line.partition(":")[0] for line in Path("/etc/passwd").read_text().splitlines()}
-    return [p.pw_name for p in pwd.getpwall() if p.pw_name in local
+    names = [p.pw_name for p in pwd.getpwall() if p.pw_name in local
             and (p.pw_name == "root" or 1000 <= p.pw_uid < 65534)
             and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", p.pw_name)]
+    return sorted(names, key=lambda n: (n != "root", not admin(n), n))
+
+
+def role(name):
+    return "root" if name == "root" else "sudo" if admin(name) else "обычные"
 
 
 def show_users():
     table([("Пользователь", "UID", "Права")] + [
-        (n, str(account(n).pw_uid), "root" if n == "root" else "sudo" if admin(n) else "обычные")
+        (n, str(account(n).pw_uid), role(n))
         for n in users()])
 
 
@@ -586,20 +591,30 @@ def ssh_text(s):
     lines = []
     if s.get("ssh_ports"):
         lines += ["Port " + str(p) for p in s["ssh_ports"]]
+    # Keep pre-1.5 settings intact until the owner confirms the transition.
     if s.get("allow"):
         lines += ["PermitRootLogin " + ("prohibit-password" if "root" in s["allow"] else "no"),
                   "AllowUsers " + " ".join(s["allow"]), "AuthenticationMethods publickey",
                   "PubkeyAuthentication yes", "PasswordAuthentication no", "KbdInteractiveAuthentication no"]
     if s.get("blocked"):
         lines.append("DenyUsers " + " ".join(s["blocked"]))
+    if s.get("password_off"):
+        lines += ["PasswordAuthentication no", "KbdInteractiveAuthentication no"]
     # Carry forward the old release's unmanaged lines until explicit retirement.
     if s.get("hard") and SSHD.exists():
         owned = {"port", "x11forwarding", *SSH_KEYS}
         lines.extend(line for line in SSHD.read_text().splitlines()
-                     if line.strip() and line.split()[0].lower() not in owned)
+                     if line.strip() and line.split()[0].lower() not in owned | {"match"})
     x11 = s.get("x11", False if s.get("hard") else None)
     if x11 is not None:
         lines.append("X11Forwarding " + ("yes" if x11 else "no"))
+    # Match sections go last. Never replace a third-party AuthenticationMethods rule.
+    for name, enabled in sorted(s.get("password_users", {}).items()):
+        lines.append("Match User " + username(name))
+        lines.append("    PasswordAuthentication " + ("yes" if enabled else "no"))
+        lines.append("    KbdInteractiveAuthentication no")
+        if enabled and name == "root":
+            lines.append("    PermitRootLogin yes")
     return "\n".join(lines) + "\n"
 
 
@@ -612,17 +627,109 @@ def socket_text(ports):
     return "\n".join(lines) + "\n"
 
 
+def legacy_rules(s):
+    return bool(s.get("allow") or s.get("blocked"))
+
+
+def login_policy(s):
+    return tuple(s.get(k) for k in ("allow", "blocked", "password_off", "password_users"))
+
+
+def needs_admin_key(before, s):
+    if s.get("password_off") and not before.get("password_off"):
+        return True
+    previous = before.get("password_users", {})
+    current = s.get("password_users", {})
+    return previous != current and any(
+        admin(n) and not current.get(n) and previous.get(n) != current.get(n)
+        for n in users() if n in previous or n in current)
+
+
+def login_permitted(name, e):
+    allowed = e.get("allowusers", "").split()
+    denied = e.get("denyusers", "").split()
+    # Complex Match, group and pattern rules cannot prove a fallback login.
+    return (not e.get("allowgroups") and not e.get("denygroups")
+            and (not allowed or name in allowed) and name not in denied
+            and all(re.fullmatch(r"[a-z_][a-z0-9_-]*", n) for n in denied)
+            and (name != "root" or e.get("permitrootlogin") in
+                 ("yes", "without-password", "prohibit-password")))
+
+
+def accepts_key(name, e):
+    return (login_permitted(name, e) and e.get("pubkeyauthentication") == "yes"
+            and ".ssh/authorized_keys" in e.get("authorizedkeysfile", "").split()
+            and bool(set(e.get("authenticationmethods", "").split()) & {"any", "publickey"}))
+
+
+def administrator_key(ports, exclude=None):
+    for name in users():
+        if name == exclude or not admin(name):
+            continue
+        try:
+            shell = account(name).pw_shell
+            if (Path(shell).name not in ("false", "nologin") and os.access(shell, os.X_OK)
+                    and key_list(lines_for(name))
+                    and all(accepts_key(name, effective(name, port)) for port in ports)):
+                return name
+        except MENU_ERRORS:
+            continue
+    return None
+
+
+def require_admin_key(ports, exclude=None):
+    check(administrator_key(ports, exclude),
+          "Нужен проверенный SSH-ключ у root или пользователя с правами sudo. Проверьте раздел 3.")
+
+
+def password_status(name, e):
+    if (name == "root" and e.get("permitrootlogin") != "yes"
+            or name in e.get("denyusers", "").split()):
+        return "запрещён"
+    methods = e.get("authenticationmethods", "any").split()
+    if e.get("kbdinteractiveauthentication") == "yes":
+        return "проверить PAM"
+    if e.get("passwordauthentication") == "no" or methods == ["publickey"]:
+        return "запрещён"
+    if not login_permitted(name, e) or not set(methods) & {"any", "password"}:
+        return "проверить"
+    return password_access(e)
+
+
+def validate_passwords(s, ports):
+    overrides = s.get("password_users", {})
+    if not overrides and not s.get("password_off"):
+        return
+    names = set(overrides)
+    if s.get("password_off"):
+        names.update(users())
+    for port in ports:
+        if s.get("password_off"):
+            e = effective(port=port)
+            check(e.get("passwordauthentication") == e.get("kbdinteractiveauthentication") == "no",
+                  "Не удалось отключить парольный вход по умолчанию.")
+        for name in sorted(names):
+            e = effective(name, port)
+            wanted = overrides.get(name, False)
+            check(e.get("passwordauthentication") == ("yes" if wanted else "no")
+                  and e.get("kbdinteractiveauthentication") == "no"
+                  and (not wanted or password_status(name, e) == "разрешён"),
+                  f"Конфликт правил пароля для {name} на порту {port}. Проверьте настройки OpenSSH.")
+
+
 def validate_access(s, ports):
+    validate_passwords(s, ports)
     allowed = s.get("allow", [])
     blocked = s.get("blocked", [])
     check(not set(allowed) & set(blocked), "Пользователь одновременно разрешён и заблокирован")
     if allowed:
-        check(any(admin(n) for n in allowed), "Нужен хотя бы один администратор с ключом")
+        check(any(admin(n) and key_list(lines_for(n)) for n in allowed),
+              "Нужен хотя бы один администратор с ключом")
     for n in allowed:
         p = account(n)
         check(Path(p.pw_shell).name not in ("false", "nologin") and os.access(p.pw_shell, os.X_OK),
               f"У пользователя {n} нет рабочей оболочки")
-        check(key_list(lines_for(n)), f"Нет проверенного обычного ключа для {n}")
+        # Individual users may intentionally have no keys.
         for port in ports:
             eff = effective(n, port)
             for k, expected in (("authenticationmethods", "publickey"), ("pubkeyauthentication", "yes"),
@@ -1397,7 +1504,8 @@ def check_switch(ports, old):
 
 def apply_plan(s, keys=None, fw=None, ping=None, ban=False, net=None, rename=None, bbr=None):
     before = load(STATE)
-    keys = {u: lines for u, lines in (keys or {}).items() if lines != lines_for(u)}
+    previous_keys = {u: lines_for(u) for u in keys or {}}
+    keys = {u: lines for u, lines in (keys or {}).items() if lines != previous_keys[u]}
     ports_changed = before.get("ssh_ports") != s.get("ssh_ports")
     ssh = ssh_text(s) != ssh_text(before) or ports_changed or bool(s.get("hard")) != bool(before.get("hard"))
     old = ssh_ports() if ssh or fw or ban or keys else []
@@ -1416,9 +1524,11 @@ def apply_plan(s, keys=None, fw=None, ping=None, ban=False, net=None, rename=Non
                   "Уже активна сторонняя защита sshd. Сначала настройте Fail2ban через меню.")
     if ssh or keys:
         sshd_test("-t")
-        if before.get("allow") != s.get("allow") and s.get("allow"):
-            for name in s["allow"]:
-                check(key_list(keys[name] if name in keys else lines_for(name)), f"Нет ключа для {name}")
+    if ssh and ssh_text(before).strip():
+        check(SSHD.is_file() and not SSHD.is_symlink() and SSHD.read_text() == ssh_text(before),
+              f"Файл {SSHD} изменён вне программы. Сначала проверьте его вручную.")
+    removing_key = any(admin(n) and set(key_list(previous_keys[n]).values()) - set(key_list(lines).values())
+                       for n, lines in keys.items())
     if ssh and not ssh_text(before).strip():
         check(not SSHD.exists() and not SSHD.is_symlink(),
               f"Найдена неизвестная конфигурация SSH. Проверьте файл {SSHD}.")
@@ -1441,6 +1551,7 @@ def apply_plan(s, keys=None, fw=None, ping=None, ban=False, net=None, rename=Non
             for group in s.get("network_original", {}):
                 sync_ufw_sysctl(group, True)
         for name, lines in keys.items():
+            check(previous_keys[name] == lines_for(name), f"{name}: список ключей изменился. Повторите настройку.")
             store_keys(name, lines)
         if ssh:
             config = ssh_text(s)
@@ -1456,6 +1567,11 @@ def apply_plan(s, keys=None, fw=None, ping=None, ban=False, net=None, rename=Non
                       "Задан дополнительный Port вне утилиты. Проверьте конфигурацию SSH.")
         if ssh or keys:
             validate_access(s, ports)
+            if removing_key or needs_admin_key(before, s) or (ports_changed and s.get("password_off")):
+                require_admin_key(ports)
+            for name in keys:
+                if key_list(keys[name]) and not all(accepts_key(name, effective(name, p)) for p in ports):
+                    print(color(f"{name}: проверьте правила OpenSSH. Вход по этому ключу не подтверждён.", "33"))
         if requires_ufw and (fw or ports_changed):
             setup_fw(s, ports, old, fw, ping)
         elif ping is not None:
@@ -1535,69 +1651,42 @@ def finish_pending(s):
         print(f"Для подтверждения войдите через {new} и откройте меню. Для ручной смены — пункт 4.")
 
 
-def select_user(preferred, require_sudo):
-    names = [name for name in users() if name != "root"]
-    if not names:
-        print("Помимо root, на сервере пока нет локальных пользователей.")
-        if not yes("Создать пользователя?", True):
+def pick_users(names, *, multiple=True, wizard=False):
+    def parse(value):
+        if not value or value == "0":
+            if wizard and not value:
+                return []
             raise Back
-        return create_account(require_sudo=require_sudo)
-    items = [n + (" (sudo)" if admin(n) else "") for n in names]
-    default = str(names.index(preferred) + 1) if preferred in names else ""
-    choice = choose("Выберите пользователя", items + ["Создать нового пользователя"], default)
-    if not choice:
-        raise Back
-    if choice > len(names):
-        return create_account(require_sudo=require_sudo)
-    return names[choice - 1]
+        items = value.split(",") if multiple else [value]
+        return list(dict.fromkeys(names[number(item.strip(), 1, len(names)) - 1] for item in items))
+
+    prompt = "Номера пользователей через запятую (например, 1,2)" if multiple else "Номер пользователя"
+    if wizard:
+        prompt += ". Enter — оставить ключи"
+    else:
+        prompt += " (Enter — назад)"
+    return validated(prompt, parse)
 
 
-def select_list(value):
-    names = list(dict.fromkeys(username(n.strip()) for n in value.split(",")))
-    for name in names:
-        if name not in users():
-            available_name(name)
-            print(f"Пользователя {name} пока нет.")
-            if not yes("Перейти к созданию пользователя?", True):
-                raise Problem("Исправьте список или нажмите < для возврата.")
-            create_account(name, require_sudo=len(names) == 1)
-    return names
-
-
-def select_access(s, preferred=""):
-    print("Список доступа в настройках программы:", ", ".join(s.get("allow", [])) or "не задан")
-    print("Варианты 1–4 разрешают вход только по ключу. Пароль для sudo сохранится.")
-    while True:
-        mode = choose("Кому разрешить подключение по SSH?", ["Только root", "Одному пользователю без root",
-                      "Root и ещё одному пользователю", "Списку пользователей", "Оставить текущие настройки"],
-                      "5" if s.get("allow") else "")
-        if not mode:
-            raise Back
-        if mode == 5:
-            return None
+def key_table():
+    names = users()
+    rows = [("№", "Пользователь", "Права", "SSH-ключей")]
+    extra = False
+    for i, name in enumerate(names, 1):
         try:
-            if mode == 1:
-                selected = ["root"]
-            elif mode in (2, 3):
-                name = select_user(preferred, mode == 2)
-                selected = (["root"] if mode == 3 else []) + [name]
-            else:
-                show_users()
-                selected = validated("Имена через запятую, включая root, если нужен его доступ", select_list)
-            for name in selected:
-                p = account(name)
-                check(Path(p.pw_shell).name not in ("false", "nologin") and os.access(p.pw_shell, os.X_OK),
-                      f"У пользователя {name} нет рабочей оболочки.")
-            check(any(admin(n) for n in selected), "Для управления сервером оставьте root или пользователя с sudo.")
-            check(not set(selected) & set(s.get("blocked", [])), "Сначала разблокируйте пользователя в пункте 2.")
-            if "root" not in selected and (not s.get("allow") or "root" in s["allow"]):
-                print(color("Прямой вход root по SSH будет запрещён на всех портах.", "33"))
-                print("Убедитесь, что у вас есть закрытый ключ и доступ к sudo.")
-            return selected
-        except Back:
-            continue
-        except Problem as exc:
-            print(color(str(exc), "31"))
+            lines = lines_for(name)
+            known = key_list(lines)
+            other = any(j not in known and line.strip() and not line.lstrip().startswith("#")
+                        for j, line in enumerate(lines))
+            extra |= other
+            count = str(len(known)) + ("*" if other else "")
+        except MENU_ERRORS:
+            count = "проверить"
+        rows.append((str(i), name, role(name), count))
+    table(rows)
+    if extra:
+        print("* Есть дополнительные записи с опциями или неизвестного формата. Они сохранены.")
+    return names
 
 
 def key_input(names, keys):
@@ -1647,59 +1736,66 @@ def collect_keys(selected, keys):
     else:
         for name in selected:
             key_input([name], keys)
-    print("Вход по ключу:", access_list(selected))
+    print("Проверены SSH-ключи:", access_list(selected))
 
 
-def choose_access(s, keys, preferred=""):
-    while True:
-        selected = select_access(s, preferred)
-        try:
-            collect_keys(selected, keys)
-        except Back:
-            keys.clear()
-            continue
-        if selected and set(selected) != set(s.get("allow", [])):
-            s["allow"] = selected
-        return selected
+def add_keys(names):
+    keys = {}
+    collect_keys(names, keys)
+    if not keys:
+        return
+    if not yes("Добавить SSH-ключи для " + access_list(keys) + "?"):
+        return False
+    apply_plan(load(STATE), keys)
 
 
 def keys_menu():
-    name = validated("Имя существующего пользователя", existing_name, "root")
     while True:
-        lines = lines_for(name)
-        known = key_list(lines)
-        for idx, fp in known.items():
-            print(f"  {idx+1}. {fp}")
-        print("Строки с опциями или ограничениями не изменяются.")
-        option = choose("Управление ключами", ["Добавить", "Заменить один", "Удалить один"])
+        names = key_table()
+        option = choose("SSH-ключи", ["Добавить SSH-ключ", "Заменить SSH-ключ",
+                                      "Удалить SSH-ключ", "Просмотреть SSH-ключи"])
         if not option:
             return
-        menu_action("Управление ключами", key_action, name, lines, known, option)
+        menu_action("SSH-ключи", key_action, names, option)
 
 
-def key_action(name, lines, known, option):
-    if option in (2, 3):
-        check(known, "Нет доступных ключей. Сначала добавьте ключ.")
-
-        def key_index(value):
-            idx = number(value, 1, len(lines)) - 1
-            check(idx in known, "Выберите номер ключа из списка.")
-            return idx
-
-        idx = validated("Номер ключа", key_index)
-        lines.pop(idx)
-    if option in (1, 2):
-        lines = validated("Вставьте публичный ключ", lambda value: add_key(lines, value))
-    check(key_list(lines), "Нельзя удалить последний обычный ключ. Используйте замену.")
-    if lines == lines_for(name):
-        print(f"{name}: ключ уже установлен. Изменения не требуются.")
+def key_action(names, option):
+    selected = pick_users(names, multiple=option == 1)
+    if option == 1:
+        return add_keys(selected)
+    name = selected[0]
+    lines = lines_for(name).copy()
+    known = key_list(lines)
+    print(f"SSH-ключи · {name}")
+    for i, (idx, fingerprint) in enumerate(known.items(), 1):
+        print(f"  {i}. {lines[idx].split()[0]}  {fingerprint}")
+    if not known:
+        print("Нет обычных SSH-ключей.")
+    print("Строки с опциями или ограничениями не изменяются.")
+    if option == 4 or not known:
         return
-    if option in (1, 2):
-        print(f"{name}: отпечаток ключа: {check_key(lines[-1])}")
-    if yes("Применить изменения для " + name + "?"):
-        apply_plan(load(STATE), {name: lines})
-    else:
+    choice = validated("Номер ключа", lambda v: number(v, 1, len(known)))
+    idx = list(known)[choice - 1]
+    original = lines.copy()
+    lines.pop(idx)
+    if option == 2:
+        def replacement(value):
+            new = add_key(lines, value)
+            check(len(new) > len(lines), "Этот ключ уже установлен. Выберите другой ключ.")
+            return new
+        lines = validated("Вставьте новый публичный SSH-ключ", replacement)
+        if check_key(lines[-1]) == known[idx]:
+            print("Этот ключ уже установлен. Изменения не требуются.")
+            return
+        print("Отпечаток нового ключа:", check_key(lines[-1]))
+    elif not key_list(lines):
+        print(color(f"Для {name} будет удалён последний обычный SSH-ключ.", "33"))
+        if admin(name):
+            require_admin_key(ssh_ports(), exclude=name)
+    if not yes(f"Применить изменения для {name}?"):
         return False
+    check(original == lines_for(name), "Список ключей изменился. Выберите ключ заново.")
+    apply_plan(load(STATE), {name: lines})
 
 
 def parse_rules(ports=(), existing=None, replace=False):
@@ -1866,37 +1962,28 @@ def set_password(name):
         raise Back
 
 
-def create_account(name="", require_sudo=True):
+def create_account(name=""):
     if not name:
         name = validated("Имя нового пользователя", available_name)
     else:
         available_name(name)
-    sudo = require_sudo or yes("Предоставить права sudo?", True)
-    role = "с правами sudo" if sudo else "без прав sudo"
     print(color("Учётная запись создаётся сразу и сохранится при отмене мастера.", "33"))
-    if not yes(f"Создать пользователя {name} {role}?"):
+    if not yes(f"Создать пользователя {name} с правами sudo?"):
         raise Back
-    if sudo:
-        packages(["sudo"])
-    cmd("useradd", "-m", "-U", "-s", "/bin/bash", *(["-G", "sudo"] if sudo else []), name)
+    packages(["sudo"])
+    cmd("useradd", "-m", "-U", "-s", "/bin/bash", "-G", "sudo", name)
     try:
-        explain_password(name, sudo)
+        explain_password(name, True)
         set_password(name)
     except BaseException:
         print(f"Пользователь {name} уже создан. Пароль можно задать в меню 2 → 3.")
-        if sudo:
-            if cmd("gpasswd", "-d", name, "sudo", optional=True).returncode:
-                print(color(f"Не удалось исключить {name} из группы sudo. Проверьте права в пункте 2.", "31"))
-            else:
-                print(f"{name} исключён из группы sudo. Вернуть членство можно в меню 2 → 4.")
+        if cmd("gpasswd", "-d", name, "sudo", optional=True).returncode:
+            print(color(f"Не удалось исключить {name} из группы sudo. Проверьте права в пункте 2.", "31"))
+        else:
+            print(f"{name} исключён из группы sudo. Вернуть членство можно в меню 2 → 4.")
         raise
-    log(f"Создан пользователь {name} {role}")
+    log(f"Создан пользователь {name} с правами sudo")
     return name
-
-
-def existing_name(value):
-    account(value)
-    return value
 
 
 def password(name):
@@ -1909,6 +1996,10 @@ def password(name):
 
 
 def rename_settings(s, old, new):
+    rules = s.get("password_users", {})
+    check(new not in rules, "Для нового имени уже существует правило пароля SSH.")
+    if old in rules:
+        rules[new] = rules.pop(old)
     for field in ("allow", "blocked"):
         if field in s:
             s[field] = [new if n == old else n for n in s[field]]
@@ -1931,6 +2022,13 @@ def rename_refs(db, old, new):
                 rename_settings(state, old, new)
                 content = json.dumps(state, sort_keys=True, ensure_ascii=False) + "\n"
             else:
+                # Keep the canonical block order for the next edit after restoring a backup.
+                blocks = re.split(r"(?m)(?=^Match User )", content)
+                if len(blocks) > 1:
+                    prefix = blocks[0]
+                    renamed = [re.sub(r"^Match User " + re.escape(old) + r"\n", "Match User " + new + "\n", b)
+                               for b in blocks[1:]]
+                    content = prefix + "".join(sorted(renamed))
                 content = re.sub(r"(?m)^(AllowUsers|DenyUsers) .+$",
                                  lambda m: " ".join(new if n == old else n for n in m[0].split()), content)
             rec[0] = base64.b64encode(content.encode()).decode()
@@ -1972,14 +2070,7 @@ def rename_user(name):
     print("Новый логин:", new)
 
 
-def other_ssh_admin(state, name):
-    blocked = state.get("blocked", [])
-    return any(n != name and n not in blocked and admin(n) for n in state.get("allow", []))
-
-
 def select_account(action):
-    state = load(STATE) if action in (5, 6, 7) else {}
-    blocked = state.get("blocked", [])
     names = []
     labels = []
     for name in users():
@@ -1993,11 +2084,7 @@ def select_account(action):
             continue
         if action == 5 and (not sudo or user.pw_gid == grp.getgrnam("sudo").gr_gid):
             continue
-        if action == 6 and (name in blocked or name not in state.get("allow", [])):
-            continue
-        if action in (5, 6) and not other_ssh_admin(state, name):
-            continue
-        if action == 7 and name not in blocked:
+        if action == 5 and not administrator_key(ssh_ports(), exclude=name):
             continue
         role = "Главный администратор" if name == "root" else (
             "Пользователь с правами sudo" if sudo else "Обычный пользователь")
@@ -2007,9 +2094,7 @@ def select_account(action):
         reasons = {
             2: "Нет пользователей для переименования. Завершите их активные сеансы и процессы.",
             4: "Нет пользователей, которых можно добавить в sudo.",
-            5: "Нет подходящих участников sudo. Нужен другой администратор с доступом по SSH (пункт 5 главного меню).",
-            6: "Нет подходящих пользователей. Проверьте список доступа и второго администратора в пункте 5 главного меню.",
-            7: "Нет пользователей с блокировкой SSH, установленной этой утилитой.",
+            5: "Нужен другой администратор с проверенным SSH-ключом и подходящий участник группы sudo.",
         }
         raise Problem(reasons.get(action, "Нет подходящих локальных пользователей."))
     choice = choose("Выберите пользователя", labels)
@@ -2021,8 +2106,8 @@ def select_account(action):
 def users_menu():
     while True:
         show_users()
-        i = choose("Пользователи", ["Создать пользователя с sudo", "Переименовать", "Изменить пароль",
-                                   "Добавить в sudo", "Исключить из sudo", "Закрыть вход по SSH", "Снять блокировку SSH"])
+        i = choose("Пользователи", ["Создать пользователя с правами sudo", "Переименовать", "Изменить пароль",
+                                   "Добавить в sudo", "Исключить из sudo"])
         if not i:
             return
         menu_action("Пользователи", user_action, i)
@@ -2032,20 +2117,19 @@ def user_action(i):
     if i == 1:
         name = create_account()
         print(f"Пользователь {name} создан.")
-        if yes("Сразу настроить доступ по ключам?", True):
-            return access_menu(name)
+        if yes("Сразу добавить публичный SSH-ключ?", True):
+            return add_keys([name])
         return
     name = select_account(i)
     if i == 3:
         return password(name)
-    check(name != "root", "Доступ root настраивается в пункте 5")
+    check(name != "root", "Это действие недоступно для root.")
     account(name)
     if i == 2:
         return rename_user(name)
     elif i in (4, 5):
         if i == 5:
-            check(other_ssh_admin(load(STATE), name),
-                  "Сначала настройте вход другого администратора через пункт 5")
+            require_admin_key(ssh_ports(), exclude=name)
             check(account(name).pw_gid != grp.getgrnam("sudo").gr_gid, "sudo — основная группа")
         question = f"Добавить {name} в группу sudo?" if i == 4 else f"Исключить {name} из группы sudo?"
         if yes(question):
@@ -2054,43 +2138,109 @@ def user_action(i):
             print("Изменения вступят в силу в новых сеансах. Собственные правила sudoers не меняются.")
         else:
             return False
-    else:
-        s = load(STATE)
-        blocked = set(s.get("blocked", []))
-        if i == 6:
-            check(name in s.get("allow", []) and other_ssh_admin(s, name),
-                  "Проверьте доступ пользователя и другого администратора в пункте 5.")
-            s["allow"] = [n for n in s["allow"] if n != name]
-            blocked.add(name)
-        else:
-            check(name in blocked, "Блокировка уже снята.")
-            blocked.remove(name)
-            print("Для допуска к SSH добавьте пользователя в список разрешённых через пункт 5 главного меню.")
-        s["blocked"] = sorted(blocked)
-        if yes(f"Закрыть вход по SSH для {name}?" if i == 6 else f"Снять блокировку SSH для {name}?"):
-            apply_plan(s)
-        else:
+
+
+def password_table(s):
+    names = users()
+    ports = ssh_ports()
+    rows = [("№", "Пользователь", "Права", "Вход по паролю")]
+    for i, name in enumerate(names, 1):
+        status = {password_status(name, effective(name, p)) for p in ports}
+        rows.append((str(i), name, role(name), status.pop() if len(status) == 1 else "по портам"))
+    table(rows)
+    print("Показаны правила OpenSSH. Системные пароли и права sudo сохраняются.")
+    if legacy_rules(s):
+        print(color("Действуют ограничения прежней версии. Переход требует подтверждения.", "33"))
+    return names
+
+
+def change_password_rules(s, option, names):
+    selected = pick_users(names) if option in (2, 3) else []
+    if legacy_rules(s):
+        print("Прежняя версия ограничивает список пользователей SSH.")
+        if s.get("allow"):
+            print("Ранее разрешены:", access_list(s["allow"]))
+        if s.get("blocked"):
+            print("Заблокированы:", access_list(s["blocked"]))
+        print(color("После снятия ограничений другие пользователи, включая root, могут войти "
+                    "со своими ключами. Пароль по умолчанию останется запрещён.", "33"))
+        if not yes("Снять прежние ограничения утилиты и перейти на новые правила?"):
             return False
+        s.pop("allow", None)
+        s.pop("blocked", None)
+        s["password_off"] = True
+    if option == 1:
+        s["password_off"] = True
+        s.pop("password_users", None)
+    if option == 2 and "root" in selected:
+        check(all(effective("root", port).get("permitrootlogin") in
+                  ("yes", "without-password", "prohibit-password") for port in ssh_ports()),
+              "Прямой вход root ограничен. Проверьте правила OpenSSH или сначала снимите прежние ограничения.")
+        print(color("Внимание! Пароль root позволит войти напрямую с полными правами.", "33"))
+        if not yes("Разрешить вход по SSH с паролем для root?"):
+            return False
+    for name in selected:
+        if option == 2:
+            status = out("passwd", "-S", name).split()
+            check(len(status) > 1 and status[1] == "P",
+                  f"{name}: нет действующего пароля. Проверьте учётную запись в разделе 2.")
+        if option == 3 and s.get("password_off"):
+            s.get("password_users", {}).pop(name, None)
+        else:
+            s.setdefault("password_users", {})[name] = option == 2
+    if selected and option == 2:
+        print("У остальных пользователей правила пароля сохраняются.")
+        print("Разрешение останется в силе до ручного отключения через раздел 5.")
+    if not s.get("password_users"):
+        s.pop("password_users", None)
+    return True
 
 
-def access_menu(preferred=""):
+def password_plan(old, s, row):
+    if legacy_rules(old) and not legacy_rules(s):
+        row("Ограничения прежней версии", "действуют", "снять")
+    if s.get("password_off") and not old.get("password_off"):
+        row("Пароль SSH по умолчанию", password_access(effective()), "запретить")
+    previous, current = (v.get("password_users", {}) for v in (old, s))
+    for name in sorted(previous.keys() | current.keys()):
+        if previous.get(name) != current.get(name):
+            row(f"Пароль SSH · {name}", password_status(name, effective(name)),
+                "разрешить" if current.get(name) else "запретить")
+
+
+def password_action(option, names):
+    old = load(STATE)
+    s = copy.deepcopy(old)
+    if not change_password_rules(s, option, names):
+        return False
+    if s == old:
+        validate_passwords(s, ssh_ports())
+        print("Изменения не требуются.")
+        return
+    rows = [("Параметр", "Сейчас", "После")]
+    password_plan(old, s, lambda *r: rows.append(r))
+    table(rows, changes=True)
+    print("Изменения вступят в силу на всех портах SSH. Не закрывайте текущий сеанс.")
+    if not yes("Применить настройки входа по SSH с паролем?"):
+        return False
+    apply_plan(s)
+
+
+PASSWORD_OPTIONS = ["Запретить вход по паролю для всех", "Разрешить вход по паролю выбранным пользователям",
+                    "Запретить вход по паролю выбранным пользователям"]
+
+
+def password_menu():
     while True:
         s = load(STATE)
-        keys = {}
-        show_users()
-        if not choose_access(s, keys, preferred):
-            return False
-        menu_action("Доступ SSH", access_action, s, keys)
-        preferred = ""
-
-
-def access_action(s, keys):
-    if not keys and s == load(STATE):
-        print("Изменения не требуются.")
-    elif yes("Применить правила доступа SSH?"):
-        apply_plan(s, keys)
-    else:
-        return False
+        names = password_table(s)
+        options = PASSWORD_OPTIONS.copy()
+        if legacy_rules(s):
+            options.append("Снять ограничения прежней версии и сохранить запрет паролей")
+        option = choose("Вход по SSH с паролем", options)
+        if not option:
+            return
+        menu_action("Вход по SSH с паролем", password_action, option, names)
 
 
 def missing_ufw_rules(wanted, status):
@@ -2126,23 +2276,15 @@ def plan_table(s, keys, fw, ping, ban, selected):
     ports = ssh_ports()
     planned = s["ssh_ports"] if s.get("ssh_ports") != old.get("ssh_ports") else ports
     port_change = planned != ports
-    port = check_port(ports, connection_port())
-    e = effective(port=port)
-    root = root_access(effective("root", port))
     rows = [("Параметр", "Сейчас", "После")]
 
     def row(label, current, target=None):
         rows.append((label, current, target if target is not None and target != current else UNCHANGED))
 
-    access_change = old.get("allow") != s.get("allow")
-    if selected and not access_change and not port_change and not keys:
-        # A saved choice alone does not prove sshd is using the expected policy.
+    access_change = login_policy(old) != login_policy(s)
+    if not access_change and not port_change and not keys and (legacy_rules(s) or s.get("password_off")
+                                                              or s.get("password_users")):
         validate_access(s, ports)
-    row("Доступ SSH", access_list(e.get("allowusers", "").split()), access_list(selected) if selected else None)
-    row("Вход root", root, ("по ключу" if "root" in selected else "запрещён") if selected else None)
-    row("Вход по паролю", password_access(e), "запрещён" if selected else None)
-    if access_change and all(r[2] == UNCHANGED for r in rows[1:]):
-        row("Правила доступа", "системные", "только по ключам через утилиту")
     for name in selected or []:
         lines = lines_for(name)
         if keys.get(name) == lines:
@@ -2152,6 +2294,7 @@ def plan_table(s, keys, fw, ping, ban, selected):
     if s.get("pending") != old.get("pending"):
         row("Переход SSH", str(old.get("pending", "—")), str(s.get("pending", "—")))
 
+    password_plan(old, s, row)
     active_fw = ufw_on()
     row("UFW", "включён" if active_fw else "выключен", "включён" if fw else None)
     row("Порты утилиты", rule_list(old.get("rules", [])), rule_list(s.get("rules", [])))
@@ -2168,7 +2311,6 @@ def plan_table(s, keys, fw, ping, ban, selected):
             fw = None
     current_ping = ping_status() if active_fw or fw else "—"
     next_ping = {None: None, True: "разрешён", False: "заблокирован"}[ping]
-    row("Ping в UFW", current_ping, next_ping)
     if next_ping == current_ping:
         ping = None
 
@@ -2197,6 +2339,7 @@ def plan_table(s, keys, fw, ping, ban, selected):
         if configured and enabled and matches:
             ban = False
 
+    row("Ping в UFW", current_ping, next_ping)
     table(rows, changes=True)
     if s == old and not keys and not fw and ping is None and not ban:
         print(color("Изменения не требуются.", "32"))
@@ -2215,19 +2358,20 @@ def plan_table(s, keys, fw, ping, ban, selected):
     if access_change or port_change or keys:
         print(color("Не закрывайте текущий сеанс. Проверьте вход в новом окне и доступ к консоли хостинга.", "33"))
     if access_change:
-        print("Правила доступа изменятся сразу на всех портах SSH.")
+        print("Правила входа по паролю изменятся сразу на всех портах SSH.")
     return fw, ping, ban, bool(access_change or port_change or keys)
+
+
+SETUP_TITLES = ("Пользователи и sudo", "SSH-ключи", "Порт SSH", "Вход по SSH с паролем",
+                "UFW и порты", "Fail2ban", "Ping")
 
 
 def full():
     initial = load(STATE)
-    titles = ["Пользователь и sudo", "Доступ по SSH", "Публичные ключи", "Порт SSH",
-              "Межсетевой экран UFW", "Ответы на ping", "Fail2ban", "План изменений"]
+    titles = (*SETUP_TITLES, "План изменений")
     print("Enter — предложенное значение, < — предыдущий шаг, ! — отменить мастер.")
-    preferred = ""
-    selected = None
+    selected = []
     keys = {}
-    connection = copy.deepcopy(initial)
     fw = ping = ban = None
     history = []
     step = 0
@@ -2237,19 +2381,32 @@ def full():
             if step == 0:
                 show_users()
                 if yes("Создать нового пользователя с правами sudo?"):
-                    preferred = create_account()
+                    create_account()
             elif step == 1:
-                choice = select_access(initial, preferred)
-                if choice != selected:
-                    keys.clear()
-                selected = choice
+                keys.clear()
+                names = key_table()
+                print("Выберите пользователей для проверки или добавления SSH-ключей.")
+                selected = pick_users(names, wizard=True)
+                try:
+                    collect_keys(selected, keys)
+                except Back:
+                    continue
             elif step == 2:
-                collect_keys(selected, keys)
+                ports_plan = copy.deepcopy(initial)
+                enter_port(ports_plan)
             elif step == 3:
-                connection = copy.deepcopy(initial)
-                if selected and set(selected) != set(initial.get("allow", [])):
-                    connection["allow"] = selected
-                enter_port(connection)
+                connection = copy.deepcopy(ports_plan)
+                names = password_table(initial)
+                print("Перед отключением пароля проверьте вход по SSH-ключу.")
+                option = choose("Вход по SSH с паролем", PASSWORD_OPTIONS + ["Оставить текущие настройки"], "4")
+                if not option:
+                    raise Back
+                if option != 4:
+                    try:
+                        if not change_password_rules(connection, option, names):
+                            continue
+                    except Back:
+                        continue
             elif step == 4:
                 firewall = copy.deepcopy(connection)
                 print("Политика по умолчанию: запретить входящие, разрешить исходящие.")
@@ -2262,12 +2419,12 @@ def full():
                         firewall["rules"] = sorted(set(firewall.get("rules", [])) | set(rules))
                 ping = None
             elif step == 5:
-                ping = ping_prompt()
-            elif step == 6:
                 plan = copy.deepcopy(firewall)
                 ban = yes("Настроить блокировку IP после неудачных попыток входа по SSH?", True)
                 if ban:
                     plan["ban"] = ban_prompt(plan)
+            elif step == 6:
+                ping = ping_prompt()
             else:
                 changeset = plan_table(plan, keys, fw, ping, ban, selected)
                 if changeset is None:
@@ -2288,10 +2445,8 @@ def full():
             continue
         history.append(step)
         step += 1
-        if step == 2 and not selected:
-            step = 3
-        if step == 5 and not (fw or ufw_on()):
-            step = 6
+        if step == 6 and not (fw or ufw_on()):
+            step = 7
 
 
 def trusted_program(path):
@@ -2828,9 +2983,13 @@ def summary():
         field("Порты SSH", ", ".join(map(str, ports)))
         field("Порт текущего сеанса", session or "локальный / неизвестно")
         field("Вход root", root_access(effective("root", port)))
-        field("Вход по паролю", password_access(e))
-        field("Список доступа SSH", access_list(e.get("allowusers", "").split()))
-    except (OSError, Problem) as exc:
+        field("Пароль SSH по умолчанию", password_access(e))
+        s = load(STATE)
+        if s.get("password_users"):
+            field("Личные правила пароля", "см. раздел 5")
+        if legacy_rules(s):
+            field("Прежние правила SSH", "сохранены · раздел 5")
+    except (OSError, Problem, ValueError) as exc:
         print(color(f"Проверка SSH. {exc}", "33"))
     try:
         fw = ufw_on()
@@ -2864,6 +3023,7 @@ def details():
     e = effective()
     for k in SSH_KEYS:
         print(k, e.get(k, "—"))
+    password_table(load(STATE))
     if shutil.which("ufw"):
         print(out("ufw", "status", "verbose"))
     print("Очереди интерфейсов")
@@ -2894,6 +3054,9 @@ def audit():
             findings.append("Переход SSH ещё не подтверждён")
         if e.get("passwordauthentication") == "yes" or e.get("kbdinteractiveauthentication") == "yes":
             findings.append("Проверьте парольный или интерактивный вход SSH")
+        for name, enabled in s.get("password_users", {}).items():
+            if enabled:
+                findings.append(f"Разрешён вход по SSH с паролем для {name}")
         if effective("root", port).get("permitrootlogin") == "yes":
             findings.append("Root без отдельного ограничения метода входа")
         validate_access(s, ports)
@@ -2953,14 +3116,12 @@ def ping_action(ping):
 
 
 def menu():
-    items = ("Первоначальная настройка", "Пользователи и sudo",
-             "SSH-ключи", "Сменить SSH-порт", "Доступ SSH для root и пользователей",
-             "UFW и порты", "Fail2ban", "Ping", "Дополнительная защита", "BBR и очередь TCP",
+    items = ("Первоначальная настройка", *SETUP_TITLES, "Дополнительная защита", "BBR и очередь TCP",
              "Журнал и перезагрузки", "Аудит без изменений", "Подробные настройки",
              "Резервные копии и восстановление", "Автообновления Ubuntu", "Обновление утилит")
     actions = {1: full, 4: port_action, 11: events, 12: audit, 13: details, 14: backups,
                16: utilities_menu}
-    submenus = {2: users_menu, 3: keys_menu, 5: access_menu, 6: firewall_menu, 7: f2b_menu,
+    submenus = {2: users_menu, 3: keys_menu, 5: password_menu, 6: firewall_menu, 7: f2b_menu,
                 8: ping_menu, 9: extras_menu, 10: bbr_menu, 15: updates_menu}
     first = True
     while True:
