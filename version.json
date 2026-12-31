@@ -1,8 +1,8 @@
 {
   "release": {
     "vps-security": {
-      "version": "1.5.0",
-      "sha256": "5a1f0e8cb113c2810e2658ee4adf30a9adf4cfb03ff661f1af82fe5db863fec7",
+      "version": "1.5.1",
+      "sha256": "281481391523b720146132a97c5d5c33973772c18c81b43bf632d22dbf187e1a",
       "previous": [
         "410c33ee819d8ba0c2d9dbf96f12805e7ca1f5d6770b7fd28bc8a4a789e98851",
         "4272189657c90f5cc3a3fc273f697667aea430e48ace10bea061a4bc514f7971",
@@ -10,6 +10,7 @@
         "4e7ea13e137192be97f29729ddb21866b5a43acb4b4302226d9cfe556c592e08",
         "50731e5f40a8db0ce8525b6e2147bef6d091f828718d9c039645f718e890fa55",
         "56123a9ade510e088b1ed9f4bb8ad561bf77a8b8469581b9680a12fdfa7e3f69",
+        "5a1f0e8cb113c2810e2658ee4adf30a9adf4cfb03ff661f1af82fe5db863fec7",
         "65feee21fe55861136775ded484fefce5c89b3bb6fe8bc06d2f118e0b98cea81",
         "6bca74b63789bc5bf8396e6984e2dc272f81694b9dbf545190bcfcb61bf7b914",
         "9e4637ba1383c49afa95f1221b9eac7be70ef91cde5170233ca9e0b39e2ffc9d",
@@ -19,15 +20,16 @@
       ]
     },
     "vps-updates": {
-      "version": "1.3.1",
-      "sha256": "b3de83d2cf113da4f75d1dbe5c360bb5785341e9c70b5b5b6511ddbc9d551a3d",
+      "version": "1.3.2",
+      "sha256": "4eacbe279c20429bffdf810074435f3b7850b94725b73f052f786d27344e69e8",
       "previous": [
         "437c671867ffc85ca3373f0644f6e01429047c2a12dc01253a0df494e455a6c0",
         "6e97154926aa2c4026642f9658e5028d1eb918e4d5acf2a26b35f4bebc7364b5",
+        "b3de83d2cf113da4f75d1dbe5c360bb5785341e9c70b5b5b6511ddbc9d551a3d",
         "d859e9dab1819ae5b312e9247d994f6184a4163abbf64ea20f64969089a9e66d",
         "f418c0a50c9b5fad475f0477fb32446226f17c1fde4dc0ef2648551dd02032e8"
       ]
     }
   },
-  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgSswQ1+PI0W4gDNo8MJICXbat2f\n/ot+gYY6F9+bFOCZAAAAAbdnBzLXVidW50dS1zZWN1cml0eS11cGRhdGVzAAAAAAAAAAZz\naGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQEJMjzDWpwZEqRVHZOQPhsJHakzgrk1mFc\n9pv79zV+L5lGl+/+NjLLo0SPYXonAqvEhWvhuBIEzleb+XH6x46w4=\n-----END SSH SIGNATURE-----\n"
+  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgSswQ1+PI0W4gDNo8MJICXbat2f\n/ot+gYY6F9+bFOCZAAAAAbdnBzLXVidW50dS1zZWN1cml0eS11cGRhdGVzAAAAAAAAAAZz\naGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQMhCVJYFD7jAvlFplwYwTc0rbj5JCLkd9+\n1SZWVBc40ljXxpKtW61IZW0Lvett4GaV6EWzX7oFGCVvjufwpUYA0=\n-----END SSH SIGNATURE-----\n"
 }

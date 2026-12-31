@@ -9,9 +9,9 @@ die() {
 
 install_kit() {
     if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-dumb} != dumb ]]; then
-        printf '\033[1;36mУстановка VPS Security 1.5.0\033[0m\n'
+        printf '\033[1;36mУстановка VPS Security 1.5.1\033[0m\n'
     else
-        echo 'Установка VPS Security 1.5.0'
+        echo 'Установка VPS Security 1.5.1'
     fi
     local offline=''
     local -a run_as_root=()
@@ -33,8 +33,8 @@ umask 077
 
 readonly revision='main'
 readonly base="https://raw.githubusercontent.com/ArrrTTT666/VPS-Ubuntu-Security-Updates/$revision"
-readonly security_sha='5a1f0e8cb113c2810e2658ee4adf30a9adf4cfb03ff661f1af82fe5db863fec7'
-readonly updates_sha='b3de83d2cf113da4f75d1dbe5c360bb5785341e9c70b5b5b6511ddbc9d551a3d'
+readonly security_sha='281481391523b720146132a97c5d5c33973772c18c81b43bf632d22dbf187e1a'
+readonly updates_sha='4eacbe279c20429bffdf810074435f3b7850b94725b73f052f786d27344e69e8'
 
 die() {
     printf 'Ошибка: %s\n' "$*" >&2
@@ -110,7 +110,8 @@ def install():
         except BlockingIOError:
             sys.exit("Закройте открытое меню vps-security перед обновлением.")
         releases = {
-            main: {"f0386ea424c7e58f2f17ada7f98738bfaec28bb546989393eb99aa65e0d31df7",
+            main: {"5a1f0e8cb113c2810e2658ee4adf30a9adf4cfb03ff661f1af82fe5db863fec7",
+                   "f0386ea424c7e58f2f17ada7f98738bfaec28bb546989393eb99aa65e0d31df7",
                    "6bca74b63789bc5bf8396e6984e2dc272f81694b9dbf545190bcfcb61bf7b914",
                    "c98a04999e65a675afc1363be7c60918e01f1073c6f565be5c883c7919a6af4b",
                    "65feee21fe55861136775ded484fefce5c89b3bb6fe8bc06d2f118e0b98cea81",
@@ -122,7 +123,8 @@ def install():
                    "a8557d4af213e9bdd8c4639831d56023c41105910ab3cef3ba0e5c9ee6a0c663",
                    "56123a9ade510e088b1ed9f4bb8ad561bf77a8b8469581b9680a12fdfa7e3f69",
                    "4e7ea13e137192be97f29729ddb21866b5a43acb4b4302226d9cfe556c592e08"},
-            source: {"f418c0a50c9b5fad475f0477fb32446226f17c1fde4dc0ef2648551dd02032e8",
+            source: {"b3de83d2cf113da4f75d1dbe5c360bb5785341e9c70b5b5b6511ddbc9d551a3d",
+                     "f418c0a50c9b5fad475f0477fb32446226f17c1fde4dc0ef2648551dd02032e8",
                      "6e97154926aa2c4026642f9658e5028d1eb918e4d5acf2a26b35f4bebc7364b5",
                      "d859e9dab1819ae5b312e9247d994f6184a4163abbf64ea20f64969089a9e66d",
                      "437c671867ffc85ca3373f0644f6e01429047c2a12dc01253a0df494e455a6c0"},

@@ -20,9 +20,10 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 MENU_API = 2
 PREVIOUS_MODULES = {
+    "b3de83d2cf113da4f75d1dbe5c360bb5785341e9c70b5b5b6511ddbc9d551a3d",  # 1.3.1
     "437c671867ffc85ca3373f0644f6e01429047c2a12dc01253a0df494e455a6c0",  # 1.3.0
     "6e97154926aa2c4026642f9658e5028d1eb918e4d5acf2a26b35f4bebc7364b5",  # 1.2.0
     "d859e9dab1819ae5b312e9247d994f6184a4163abbf64ea20f64969089a9e66d",  # 1.2.1
@@ -206,13 +207,26 @@ def jobs(plan):
     return [(clock_label(plan[action]), action) for action in ACTIONS]
 
 
-def show_schedule(plan):
+def show_schedule(plan, states=None):
     zone = output("timedatectl", "show", "-p", "Timezone", "--value", check=False)
     print(f"Время VPS · {zone or Path('/etc/localtime').resolve()} · {dt.datetime.now().astimezone():%d.%m.%Y %H:%M %Z %z}")
     for key, label in zip(ORDER, LABELS):
         suffix = " (следующий день)" if plan[key] >= DAY else ""
-        print(f"  {clock_label(plan[key])}  {label}{suffix}")
-    print(f"  Через {plan['boot_minutes']} мин после загрузки — дополнительная проверка таймеров.")
+        saved = clock_label(plan[key]) + suffix
+        if states is None:
+            print("  " + color(saved, "1") + "  " + label)
+            continue
+        timer = TIMERS[ACTIONS.index(key)]
+        if states[timer][1] == "active":
+            try:
+                when = next_timer_time(timer)
+            except (OSError, RuntimeError):
+                when = None
+            value = when or "не удалось определить"
+        else:
+            value = timer_label(*states[timer]).lower()
+        report_field(label, saved + " → " + value)
+    print("  Через " + color(str(plan["boot_minutes"]), "1") + " мин после загрузки — дополнительная проверка таймеров.")
 
 
 def color(text, code):
@@ -264,7 +278,7 @@ def read_answer(label):
 
 
 def edit_schedule(current):
-    heading("Текущее расписание" if SCHEDULE.exists() or APP.exists() else "Предложенное расписание")
+    heading("Сохранённое расписание" if SCHEDULE.exists() else "Предложенное расписание")
     show_schedule(current)
     print("ЧЧ:ММ или целый час. Enter — оставить, < — назад, ! — отменить.")
     print("Для перехода через полночь укажите + перед первым временем нового дня, например +00:15.")
@@ -704,13 +718,18 @@ def reboot():
 
 
 def report_field(label, value):
-    line = f"{label + ':':<24} {value}"
-    print(line if len(line) <= width() else f"{label}: {value}")
+    name = label + ":"
+    line = name.ljust(24) + " " + str(value)
+    if len(line) <= width():
+        print(name.ljust(24), color(str(value), "1"))
+    else:
+        print(name)
+        print("  " + color(str(value), "1"))
 
 
 def overview():
     installed = APP.is_file()
-    print()
+    heading("Текущие настройки")
     report_field("Модуль", "установлен" if installed else "не установлен")
     if not installed:
         if not PENDING.exists():
@@ -722,11 +741,12 @@ def overview():
     if match and len(version.split(".")) == 3 and all(n.isdigit() for n in version.split(".")):
         if tuple(map(int, VERSION.split("."))) > tuple(map(int, version.split("."))):
             print(color("Доступна более новая версия VPS Updates. Откройте раздел 16 главного меню.", "1;38;5;221"))
-    ready = sum(timer_state(t) == ["enabled", "active"] for t in TIMERS)
+    states = {t: timer_state(t) for t in TIMERS}
+    ready = sum(state == ["enabled", "active"] for state in states.values())
     report_field("Таймеры", f"{ready} из 4 активны с автозапуском")
     if SCHEDULE.is_file():
-        heading("Расписание")
-        show_schedule(load_schedule())
+        heading("Сохранённое время → ближайший запуск systemd")
+        show_schedule(load_schedule(), states)
     else:
         print(color("Нет сохранённого расписания. Проверьте настройки в пункте 2.", "33"))
 
@@ -738,8 +758,7 @@ def local_date(value):
     return date.strftime("%d.%m.%Y %H:%M" if "T" in value else "%d.%m.%Y")
 
 
-def timer_report(timer, service):
-    enabled, active = timer_state(timer)
+def timer_label(enabled, active):
     if enabled.startswith("masked"):
         state = "Замаскирован"
     elif active == "failed":
@@ -754,19 +773,28 @@ def timer_report(timer, service):
         state = "Остановлен"
     else:
         state = "Не активен"
+    return state
+
+
+def next_timer_time(timer):
     raw = output("systemctl", "show", "-p", "NextElapseUSecRealtime", "--value", timer)
     match = re.search(r"\d{4}-(\d\d)-(\d\d) (\d\d:\d\d):\d\d", raw)
-    when = f"{match[2]}.{match[1]} {match[3]}" if match else "—"
+    return f"{match[2]}.{match[1]} {match[3]}" if match else None
+
+
+def timer_report(timer, service):
+    state = timer_label(*timer_state(timer))
+    when = next_timer_time(timer)
     result = output("systemctl", "show", "-p", "Result", "--value", service)
     issues = []
     if state != "Активен":
         issues.append(f"{timer}: {state.lower()}.")
-    elif not match:
+    elif not when:
         issues.append(f"{timer}: не удалось определить следующий запуск.")
     if result != "success":
         issues.append(f"{service}: служба завершилась с ошибкой ({result})." if result
                       else f"{service}: нет данных о результате запуска.")
-    return state, when, issues
+    return state, when or "—", issues
 
 
 def report(codename):

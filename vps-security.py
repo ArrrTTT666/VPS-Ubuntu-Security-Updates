@@ -31,7 +31,7 @@ import time
 import urllib.request
 import zlib
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 RELEASE_URL = "https://raw.githubusercontent.com/ArrrTTT666/VPS-Ubuntu-Security-Updates/main/"
 RELEASE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIErMENfjyNFuIAzaPDCSAl22rdn/6LfoGGOhffmxTgmQ"
 RELEASE_NAMESPACE = "vps-ubuntu-security-updates"
@@ -182,6 +182,17 @@ def heading(title):
     print(color("─" * min(width(), 60), "36"))
 
 
+UNKNOWN = "не удалось определить"
+
+
+def current_heading():
+    heading("Текущие настройки")
+
+
+def divider():
+    print(color("─" * min(width(), 60), "36"))
+
+
 def gold_heading(title):
     gold = "38;5;221"  # #FFD75F
     size = min(width(), 60)
@@ -296,7 +307,10 @@ def read_choice(count, default):
 
 
 def choose(title, items, default="0"):
-    heading(title)
+    if title:
+        heading(title)
+    else:
+        divider()
     for i, item in enumerate(items, 1):
         print(f" {i:2}. {item}")
     print("  0. Назад")
@@ -343,13 +357,15 @@ def table(rows, *, changes=False):
                 print(color(line, "1;36"))
             elif changes and row[-1] != UNCHANGED:
                 print(color(line, "1;33"))
-            else:
+            elif changes:
                 print(line)
+            else:
+                print(color(line, "1"))
         elif index:
             print(color(row[0], "1;36"))
             for column, (label, value) in enumerate(zip(rows[0][1:], row[1:]), 1):
-                line = f"  {label}: {value}"
-                print(color(line, "1;33") if changes and column == 2 and value != UNCHANGED else line)
+                highlight = changes and column == 2 and value != UNCHANGED
+                field(label, value, indent=2, tone="1;33" if highlight else "1")
 
 
 def number(value, lower=1, upper=65535):
@@ -393,6 +409,7 @@ def role(name):
 
 
 def show_users():
+    current_heading()
     table([("Пользователь", "UID", "Права")] + [
         (n, str(account(n).pw_uid), role(n))
         for n in users()])
@@ -802,6 +819,75 @@ def ufw_on():
     return bool(shutil.which("ufw") and out("ufw", "status").startswith("Status: active"))
 
 
+def ufw_view():
+    if not shutil.which("ufw"):
+        return "не установлен", ""
+    try:
+        status = out("ufw", "status", "verbose")
+    except MENU_ERRORS:
+        return UNKNOWN, ""
+    if status.startswith("Status: active"):
+        return "включён", status
+    return ("выключен" if status.startswith("Status: inactive") else UNKNOWN), ""
+
+
+def ufw_policy(status, direction):
+    match = re.search(r"\b(allow|deny|reject) \(" + direction + r"\)", status)
+    if not match:
+        return UNKNOWN
+    return {"allow": "разрешены", "deny": "запрещены", "reject": "отклоняются"}[match[1]]
+
+
+def ufw_inbound(status):
+    """Keep the destination, protocol, interface and source of every incoming permission."""
+    rules = {}
+    for line in status.splitlines():
+        # Verbose output expands application profiles to their actual ports.
+        line = line.partition("#")[0].strip()
+        match = re.fullmatch(r"(.+?)\s+(ALLOW|LIMIT)\s+IN\s+(.+)", line)
+        if not match:
+            continue
+        target, action, source = match.groups()
+        family = "IPv6" if "(v6)" in line or re.search(r":[a-fA-F0-9]*:", line) else "IPv4"
+        target = target.replace(" (v6)", "").replace("Anywhere", "все порты")
+        source = re.sub(r"\s+\(log(?:-all)?\)$", "", source.replace(" (v6)", ""))
+        if source != "Anywhere":
+            target += " от " + source
+        if action == "LIMIT":
+            target += " (лимит)"
+        rules.setdefault(target, set()).add(family)
+    if not rules:
+        return "нет явных разрешений" if "Default:" in status else UNKNOWN
+    return ", ".join(t if len(families) == 2 else f"{t} [{next(iter(families))}]"
+                     for t, families in rules.items())
+
+
+def show_firewall(saved=None, *, compact=False):
+    state, status = ufw_view()
+    if not compact:
+        current_heading()
+    field("UFW", state)
+    if status:
+        if not compact:
+            field("Входящие по умолчанию", ufw_policy(status, "incoming"))
+            field("Исходящие по умолчанию", ufw_policy(status, "outgoing"))
+        elif ufw_policy(status, "incoming") != "запрещены":
+            field("Входящие по умолчанию", ufw_policy(status, "incoming"))
+    if not compact:
+        try:
+            ports = ", ".join(f"{p}/tcp" for p in ssh_ports())
+        except MENU_ERRORS:
+            ports = UNKNOWN
+        field("Порты SSH", ports)
+    if status:
+        field("Разрешённые порты UFW", ufw_inbound(status))
+        if re.search(r"(?m)^[^#\n]+\s(?:DENY|REJECT) IN\s", status):
+            print("Есть запрещающие правила. Порядок правил смотрите в разделе 13.")
+    if saved is not None:
+        field("Список утилиты", rule_list(saved))
+    return state
+
+
 def ufw_rules():
     rows = out("ufw", "show", "added").splitlines()
     return [shlex.split(line) for line in rows if line.startswith("ufw ")]
@@ -842,7 +928,10 @@ def allow_rule(rule):
 def ping_rule(path, ipv6):
     if not path.exists():
         return "файл отсутствует", None
-    text = path.read_text()
+    return parse_ping_rule(path.read_text(), ipv6)
+
+
+def parse_ping_rule(text, ipv6):
     chain = "ufw6-before-input" if ipv6 else "ufw-before-input"
     proto = r"(?:icmpv6|ipv6-icmp)" if ipv6 else "icmp"
     option = "icmpv6" if ipv6 else "icmp"
@@ -1108,8 +1197,9 @@ def bbr_apply(s, action):
 def bbr_menu():
     while True:
         s = load(STATE)
+        current_heading()
         tcp_summary()
-        print("Алгоритмы ядра:", kernel_value(AVAILABLE) or "нет данных")
+        field("Алгоритмы ядра", kernel_value(AVAILABLE) or UNKNOWN)
         print("Изменения затрагивают новые TCP-соединения. Ядро не заменяется.")
         choice = choose("BBR и очередь TCP", ["Включить BBR и выбрать очередь", "Отключить BBR",
                                              "Вернуть исходные параметры TCP", "Показать очереди интерфейсов"])
@@ -1268,10 +1358,16 @@ def extras_menu():
     while True:
         s = load(STATE)
         live = net_current()
-        items = [f"{title:<16}  {extra_status(group, live)}" for group, (title, _) in EXTRAS.items()]
+        items = []
+        for group, (title, _) in EXTRAS.items():
+            try:
+                status = extra_status(group, live)
+            except MENU_ERRORS:
+                status = UNKNOWN
+            items.append(f"{title:<16}  " + color(status, "1"))
         if s.get("hard"):
             items.append("Снять прежний профиль SSH 1.2, сохранив настройку X11")
-        i = choose("Дополнительная защита", items)
+        i = choose("Текущие настройки", items)
         if not i:
             return
         menu_action("Дополнительная защита", extra_action, i, s, live)
@@ -1288,6 +1384,7 @@ def extra_action(i, s, live):
         return
     group = list(EXTRAS)[i - 1]
     title, description = EXTRAS[group]
+    field(title, extra_status(group, live))
     print(description)
     for key, value in live.items():
         if net_group(key) == group:
@@ -1458,8 +1555,8 @@ def backups():
         return
     while db:
         names = list(db)
-        i = choose("Восстановить настройки", [("Исходные" if k == "original" else "Предыдущие") +
-                                             " · " + db[k]["date"] for k in names])
+        i = choose("Доступные резервные копии", [("Исходные" if k == "original" else "Предыдущие") +
+                                             " · " + color(db[k]["date"], "1") for k in names])
         if not i:
             return False
         menu_action("Восстановить настройки", restore_copy, db[names[i-1]])
@@ -1600,7 +1697,12 @@ def apply_plan(s, keys=None, fw=None, ping=None, ban=False, net=None, rename=Non
 
 def enter_port(s):
     current = ssh_ports()
-    print("Текущие порты SSH:", ", ".join(map(str, current)))
+    current_heading()
+    field("Порты SSH", ", ".join(map(str, current)))
+    field("Порт текущего сеанса", connection_port() or "локальный / неизвестно")
+    if s.get("pending"):
+        field("Ожидает подтверждения", s["pending"])
+    divider()
     if s.get("pending"):
         print("Переход ещё не подтверждён. Enter сохранит действующие порты.")
 
@@ -1639,7 +1741,11 @@ def finish_pending(s):
     if not new:
         return False
     old = sorted(set(s["ssh_ports"]) - {new})
-    print(f"Ожидает подтверждения переход на {new}. Прежние порты: {old}")
+    current_heading()
+    field("Прежние порты SSH", ", ".join(map(str, old)))
+    field("Ожидает подтверждения", new)
+    field("Порт текущего сеанса", connection_port() or "локальный / неизвестно")
+    divider()
     if connection_port() == new and new in ssh_ports():
         if yes(f"Текущий SSH-сеанс использует {new}. Закрыть прежние порты {old}?"):
             s["ssh_ports"] = [new]
@@ -1669,6 +1775,7 @@ def pick_users(names, *, multiple=True, wizard=False):
 
 
 def key_table():
+    current_heading()
     names = users()
     rows = [("№", "Пользователь", "Права", "SSH-ключей")]
     extra = False
@@ -1814,19 +1921,74 @@ def parse_rules(ports=(), existing=None, replace=False):
     return validated("Новый список (- для очистки)" if replace else "Дополнительные порты", parse)
 
 
-def ban_prompt(s):
-    b = s.get("ban", {"tries": 7, "minutes": 30, "window": 10})
-    return {"enabled": True,
-            "tries": validated("Сколько неудачных попыток до блокировки?", lambda x: number(x, 1, 100), str(b["tries"])),
-            "minutes": validated("Длительность блокировки в минутах", lambda x: number(x, 1, 525600), str(b["minutes"])),
-            "window": validated("За сколько минут считать попытки?", lambda x: number(x, 1, 10080), str(b["window"]))}
+BAN_FIELDS = (
+    ("tries", "Попыток входа", "maxretry", "Сколько неудачных попыток до блокировки?", 7, 100),
+    ("window", "Период подсчёта", "findtime", "За сколько минут считать попытки?", 10, 525600),
+    ("minutes", "Блокировка", "bantime", "Длительность блокировки в минутах", 30, 525600),
+)
+
+
+def ban_status():
+    if not shutil.which("fail2ban-client"):
+        return "не установлен", "—"
+    try:
+        result = cmd("fail2ban-client", "status", "sshd", optional=True, timeout=5)
+        if result.returncode:
+            if ("does not exist" in result.stdout + result.stderr
+                    or prop("fail2ban.service", "ActiveState") in ("inactive", "failed")):
+                return "не активен", "—"
+            return UNKNOWN, UNKNOWN
+        count = re.search(r"Currently banned:\s*(\d+)", result.stdout)
+        return "активен", count[1] if count else UNKNOWN
+    except MENU_ERRORS:
+        return UNKNOWN, UNKNOWN
+
+
+def ban_values():
+    result = {}
+    for key, _, command, *_ in BAN_FIELDS:
+        try:
+            raw = out("fail2ban-client", "get", "sshd", command, timeout=5)
+        except MENU_ERRORS:
+            continue
+        if re.fullmatch(r"-?[0-9]+", raw):
+            result[key] = int(raw)
+    return result
+
+
+def ban_value(key, value):
+    if value is None:
+        return UNKNOWN
+    if key == "tries":
+        return str(value)
+    if value < 0:
+        return "бессрочно" if key == "minutes" else UNKNOWN
+    return f"{value // 60} мин" if value % 60 == 0 else f"{value} с"
+
+
+def show_ban():
+    current_heading()
+    status, count = ban_status()
+    field("Fail2ban для SSH", status)
+    if status == "активен":
+        values = ban_values()
+        for key, label, *_ in BAN_FIELDS:
+            field(label, ban_value(key, values.get(key)))
+        field("Заблокировано IP", count)
+
+
+def ban_prompt():
+    print("Enter — значения программы в квадратных скобках.")
+    settings = {"enabled": True}
+    for key, _, _, question, default, limit in BAN_FIELDS:
+        settings[key] = validated(question, lambda v, upper=limit: number(v, 1, upper), str(default))
+    return settings
 
 
 def f2b_menu():
     while True:
         s = load(STATE)
-        if shutil.which("fail2ban-client"):
-            print(out("fail2ban-client", "status", "sshd", optional=True) or "Защита sshd сейчас не активна")
+        show_ban()
         opt = choose("Fail2ban", ["Включить / настроить защиту SSH", "Отключить только защиту SSH",
                                 "Снять блокировку с IP", "Проверить конфигурацию и статус"])
         if not opt:
@@ -1837,7 +1999,9 @@ def f2b_menu():
 def f2b_action(opt, s):
     if opt in (1, 2):
         if opt == 1:
-            s["ban"] = ban_prompt(s)
+            s["ban"] = ban_prompt()
+            b = s["ban"]
+            field("Будет применено", f'попыток за {b["window"]} мин — {b["tries"]}, блокировка на {b["minutes"]} мин')
         else:
             check("ban" in s, "Утилита пока не управляет защитой sshd")
             s["ban"]["enabled"] = False
@@ -1846,6 +2010,10 @@ def f2b_action(opt, s):
         else:
             return False
     elif opt == 3:
+        blocked = out("fail2ban-client", "get", "sshd", "banip", timeout=5)
+        field("Заблокированные IP", blocked or "нет")
+        if not blocked:
+            return
         ip = str(validated("IP-адрес", ipaddress.ip_address))
         if yes("Разблокировать " + ip + "?"):
             print(out("fail2ban-client", "set", "sshd", "unbanip", ip))
@@ -1854,16 +2022,15 @@ def f2b_action(opt, s):
     elif opt == 4:
         print(out("fail2ban-client", "-t"))
         print(out("fail2ban-client", "status"))
+        print(out("fail2ban-client", "status", "sshd", optional=True))
 
 
 def firewall_menu():
     while True:
         s = load(STATE)
         existing = set(s.get("rules", []))
-        print("Дополнительные порты утилиты:", ", ".join(sorted(existing)) or "—")
-        if shutil.which("ufw"):
-            print(out("ufw", "status", "verbose"))
-            print(out("ufw", "show", "added"))
+        show_firewall(existing)
+        print("Удаление и замена касаются только списка утилиты. Полные правила — в разделе 13.")
         i = choose("UFW", ["Добавить порты", "Закрыть выбранные управляемые порты",
                             "Заменить список утилиты (введите - для очистки)", "Включить UFW и защитить SSH"])
         if not i:
@@ -1880,7 +2047,7 @@ def firewall_action(i, s, existing):
         s["rules"] = sorted(wanted)
     check(not any(overlaps(r, p) for r in s.get("rules", []) for p in ssh_ports()), "Порты SSH меняются отдельно")
     mode = "enable" if i == 4 or not ufw_on() else "rules"
-    print("Итоговые дополнительные порты:", ", ".join(s.get("rules", [])) or "—")
+    field("Список утилиты после изменения", rule_list(s.get("rules", [])))
     if mode == "enable":
         print("UFW будет включён. Входящие по умолчанию запрещены, исходящие разрешены.")
     if yes("Применить?"):
@@ -1889,8 +2056,39 @@ def firewall_action(i, s, existing):
         return False
 
 
+def ping_values(running):
+    for index, version in enumerate(("IPv4", "IPv6")):
+        try:
+            saved = ping_rule(PING_FILES[index], bool(index))[0]
+        except MENU_ERRORS:
+            saved = UNKNOWN
+        if not running:
+            yield version, saved
+            continue
+        program, chain = (("iptables", "ufw-before-input"), ("ip6tables", "ufw6-before-input"))[index]
+        try:
+            raw = out(program, "-w", "2", "-S", chain, timeout=5)
+            # iptables -S inserts an explicit match module before --icmp[v6]-type.
+            raw = re.sub(r" -m (?:icmp|icmp6|ipv6-icmp) (?=--icmp)", " ", raw)
+            live = parse_ping_rule(raw, bool(index))[0]
+        except MENU_ERRORS:
+            live = UNKNOWN
+        yield version, live if saved == live else f"{live} (в файле: {saved})"
+
+
+def show_ping(running=True):
+    for version, value in ping_values(running):
+        field("Входящий Ping " + version, value)
+
+
 def ping_prompt():
-    i = choose("Входящий ping IPv4 и IPv6", ["Разрешить", "Блокировать", "Оставить как есть"], "3")
+    current_heading()
+    state, _ = ufw_view()
+    if state != "включён":
+        field("UFW", state)
+        print("Показаны настройки файлов UFW. Действие правил не подтверждено.")
+    show_ping(state == "включён")
+    i = choose(None, ["Разрешить", "Блокировать", "Оставить как есть"], "3")
     if not i:
         raise Back
     return {1: True, 2: False}.get(i)
@@ -2141,12 +2339,20 @@ def user_action(i):
 
 
 def password_table(s):
+    current_heading()
     names = users()
     ports = ssh_ports()
     rows = [("№", "Пользователь", "Права", "Вход по паролю")]
     for i, name in enumerate(names, 1):
-        status = {password_status(name, effective(name, p)) for p in ports}
-        rows.append((str(i), name, role(name), status.pop() if len(status) == 1 else "по портам"))
+        by_port = {}
+        for port in ports:
+            try:
+                by_port[port] = password_status(name, effective(name, port))
+            except MENU_ERRORS:
+                by_port[port] = UNKNOWN
+        values = set(by_port.values())
+        status = values.pop() if len(values) == 1 else ", ".join(f"{p} — {v}" for p, v in by_port.items())
+        rows.append((str(i), name, role(name), status))
     table(rows)
     print("Показаны правила OpenSSH. Системные пароли и права sudo сохраняются.")
     if legacy_rules(s):
@@ -2262,15 +2468,6 @@ def missing_ufw_rules(wanted, status):
     return missing
 
 
-def ban_values():
-    result = {}
-    for key, command in (("tries", "maxretry"), ("window", "findtime"), ("minutes", "bantime")):
-        raw = out("fail2ban-client", "get", "sshd", command, optional=True)
-        if re.fullmatch(r"-?[0-9]+", raw):
-            result[key] = int(raw)
-    return result
-
-
 def plan_table(s, keys, fw, ping, ban, selected):
     old = load(STATE)
     ports = ssh_ports()
@@ -2295,40 +2492,50 @@ def plan_table(s, keys, fw, ping, ban, selected):
         row("Переход SSH", str(old.get("pending", "—")), str(s.get("pending", "—")))
 
     password_plan(old, s, row)
-    active_fw = ufw_on()
-    row("UFW", "включён" if active_fw else "выключен", "включён" if fw else None)
-    row("Порты утилиты", rule_list(old.get("rules", [])), rule_list(s.get("rules", [])))
+    state, status = ufw_view()
+    active_fw = bool(status)
+    check(state != UNKNOWN or not (fw or port_change or ping is not None),
+          "Не удалось определить состояние UFW. Проверьте раздел 6 перед изменением правил.")
+    row("UFW", state, "включён" if fw else None)
+    if active_fw:
+        field("Сейчас разрешено в UFW", ufw_inbound(status))
+        divider()
+    if s.get("rules") != old.get("rules"):
+        row("Список утилиты", rule_list(old.get("rules", [])), rule_list(s.get("rules", [])))
     if fw and active_fw:
-        status = out("ufw", "status", "verbose")
         defaults_ok = "deny (incoming)" in status and "allow (outgoing)" in status
         if not defaults_ok:
-            row("Политика UFW", "другая", "входящие запрещены, исходящие разрешены")
+            row("Входящие UFW", ufw_policy(status, "incoming"), "запрещены")
+            row("Исходящие UFW", ufw_policy(status, "outgoing"), "разрешены")
         wanted = set(s.get("rules", [])) | {f"{p}/tcp" for p in planned}
         missing = missing_ufw_rules(wanted, status)
         if missing:
             row("Открыть в UFW", "нет полного разрешения", rule_list(missing))
         if defaults_ok and not missing and s.get("rules") == old.get("rules"):
             fw = None
-    current_ping = ping_status() if active_fw or fw else "—"
+    elif fw:
+        row("Открыть в UFW", "—", rule_list(set(s.get("rules", [])) | {f"{p}/tcp" for p in planned}))
+    current_ping = ping_status() if ping is not None else None
     next_ping = {None: None, True: "разрешён", False: "заблокирован"}[ping]
-    if next_ping == current_ping:
+    if next_ping is not None and next_ping == current_ping:
         ping = None
 
-    running = ban_active()
-    row("Fail2ban · SSH", "активен" if running else "не активен", "активен" if ban else None)
+    status, _ = ban_status()
+    running = status == "активен"
+    row("Fail2ban · SSH", status, "активен" if ban else None)
+    live = ban_values() if running else {}
+    matches = running
+    for key, label, *_ in BAN_FIELDS:
+        factor = 1 if key == "tries" else 60
+        current = ban_value(key, live.get(key)) if running else "—"
+        if ban:
+            target = s["ban"][key] * factor
+            matches = matches and live.get(key) == target
+            row(label, current, ban_value(key, target))
+        elif running:
+            row(label, current)
     if ban:
         settings = s["ban"]
-        live = ban_values() if running else {}
-        matches = True
-        for key, label, factor in (("tries", "Попыток входа", 1), ("window", "Период подсчёта", 60),
-                                   ("minutes", "Блокировка", 60)):
-            value = live.get(key)
-            if value != settings[key] * factor:
-                matches = False
-            current = "—" if not running else "нет данных"
-            if value is not None:
-                current = str(value) if factor == 1 else (f"{value // 60} мин" if value % 60 == 0 else f"{value} с")
-            row(label, current, str(settings[key]) + (" мин" if factor == 60 else ""))
         configured = (settings == old.get("ban") and JAIL.exists()
                       and JAIL.read_text() == ban_config(planned, settings))
         enabled = running and prop("fail2ban.service", "UnitFileState") == "enabled"
@@ -2339,7 +2546,12 @@ def plan_table(s, keys, fw, ping, ban, selected):
         if configured and enabled and matches:
             ban = False
 
-    row("Ping в UFW", current_ping, next_ping)
+    if active_fw or fw:
+        for version, value in ping_values(active_fw):
+            label = "Ping " if active_fw else "В файле Ping "
+            row(label + version, value, next_ping if ping is not None else None)
+            if ping is None and next_ping and active_fw and value != next_ping:
+                print(f"{version}: в файле UFW уже задано выбранное значение. Проверьте действующие правила.")
     table(rows, changes=True)
     if s == old and not keys and not fw and ping is None and not ban:
         print(color("Изменения не требуются.", "32"))
@@ -2380,11 +2592,13 @@ def full():
         try:
             if step == 0:
                 show_users()
+                divider()
                 if yes("Создать нового пользователя с правами sudo?"):
                     create_account()
             elif step == 1:
                 keys.clear()
                 names = key_table()
+                divider()
                 print("Выберите пользователей для проверки или добавления SSH-ключей.")
                 selected = pick_users(names, wizard=True)
                 try:
@@ -2409,10 +2623,13 @@ def full():
                         continue
             elif step == 4:
                 firewall = copy.deepcopy(connection)
-                print("Политика по умолчанию: запретить входящие, разрешить исходящие.")
+                show_firewall()
+                divider()
+                print("При настройке UFW входящие по умолчанию запрещаются, исходящие разрешаются.")
                 fw = "enable" if yes("Настроить UFW?", True) else None
                 if fw:
-                    print("Дополнительные порты утилиты:", rule_list(firewall.get("rules", [])))
+                    if firewall.get("rules"):
+                        field("Сохранено в утилите", rule_list(firewall["rules"]))
                     ports = firewall.get("ssh_ports") or ssh_ports()
                     rules = parse_rules(ports)
                     if rules:
@@ -2420,9 +2637,11 @@ def full():
                 ping = None
             elif step == 5:
                 plan = copy.deepcopy(firewall)
-                ban = yes("Настроить блокировку IP после неудачных попыток входа по SSH?", True)
+                show_ban()
+                divider()
+                ban = yes("Настроить Fail2ban для SSH?", True)
                 if ban:
-                    plan["ban"] = ban_prompt(plan)
+                    plan["ban"] = ban_prompt()
             elif step == 6:
                 ping = ping_prompt()
             else:
@@ -2671,10 +2890,11 @@ def utilities_menu():
     versions = (installed_version(APP), installed_version(UPDATES), installed_version(UPD_SOURCE))
     security, updates, bundled = versions
     check(security == VERSION, "Запустите установленную версию VPS Security.")
+    heading("Версии утилит")
     table([("Утилита", "Установлено", "На GitHub"),
            ("VPS Security", security, release["vps-security"]["version"]),
            ("VPS Updates", updates or "не установлен", release["vps-updates"]["version"])])
-    print("VPS Updates в комплекте:", bundled or "нет файла")
+    field("VPS Updates в комплекте", bundled or "нет файла")
     options = release_options(*versions, release)
     if not options:
         print("Более новых версий нет. Понижение версии не выполняется.")
@@ -2839,7 +3059,7 @@ def updates_backups():
                                    (2, "original", "Вернуть исходные настройки и удалить модуль")):
             if key in archive:
                 check(isinstance(archive[key], dict), "Повреждена запись о резервной копии.")
-                options[number] = f"{label} · {journal_time(archive[key].get('date'))}"
+                options[number] = label + " · " + color(journal_time(archive[key].get("date")), "1")
         if not options:
             print("Резервных копий автообновлений пока нет.")
             return
@@ -2917,10 +3137,17 @@ def next_upgrade_time():
     return f"{day}.{month}.{year} {hm} {zone or ''}".rstrip()
 
 
-def field(label, value):
-    name = label + ":"
-    pad = 25 if len(str(value)) + 26 <= width() else 0
-    print(color(name.ljust(pad), "1") + " " + str(value))
+def field(label, value, *, indent=0, tone="1"):
+    name = " " * indent + label + ":"
+    value = str(value)
+    size = width()
+    if len(name) + 1 + len(value) <= size:
+        pad = 25 if not indent and len(value) + 26 <= size else 0
+        print(name.ljust(pad), color(value, tone))
+    else:
+        print(textwrap.fill(name, size, break_on_hyphens=False))
+        for line in textwrap.wrap(value, size - 2, break_on_hyphens=False):
+            print("  " + color(line, tone))
 
 
 def access_list(names):
@@ -2968,11 +3195,6 @@ def system_summary():
     field("Следующий запуск", next_upgrade_time())
 
 
-def ban_active():
-    return bool(shutil.which("fail2ban-client") and active("fail2ban.service") and
-                not cmd("fail2ban-client", "status", "sshd", optional=True).returncode)
-
-
 def summary():
     heading(f"VPS SECURITY {VERSION} · Ubuntu {platform.freedesktop_os_release().get('VERSION_ID')}")
     try:
@@ -2992,11 +3214,10 @@ def summary():
     except (OSError, Problem, ValueError) as exc:
         print(color(f"Проверка SSH. {exc}", "33"))
     try:
-        fw = ufw_on()
-        field("UFW", "включён" if fw else "выключен")
-        field("Ping в UFW", ping_status() if fw else "—")
-        field("Порты утилиты", rule_list(load(STATE).get("rules", [])))
-        field("Fail2ban для SSH", "активен" if ban_active() else "не активен")
+        fw = show_firewall(compact=True)
+        if fw == "включён":
+            show_ping()
+        field("Fail2ban для SSH", ban_status()[0])
         field("IPv6", "доступен" if Path("/proc/net/if_inet6").exists() else "проверьте ОС")
         system_summary()
     except (OSError, Problem, ValueError) as exc:
@@ -3024,12 +3245,18 @@ def details():
     for k in SSH_KEYS:
         print(k, e.get(k, "—"))
     password_table(load(STATE))
+    heading("Правила UFW")
     if shutil.which("ufw"):
         print(out("ufw", "status", "verbose"))
+        heading("Сохранённые команды UFW")
+        print(out("ufw", "show", "added"))
+    else:
+        print("UFW не установлен.")
     print("Очереди интерфейсов")
     show_queues()
     print("Активные порты TCP/UDP")
     print(out("ss", "-lntup"))
+    show_ban()
     if shutil.which("fail2ban-client"):
         print(out("fail2ban-client", "status", "sshd", optional=True))
     for k, v in net_current().items():
@@ -3054,9 +3281,10 @@ def audit():
             findings.append("Переход SSH ещё не подтверждён")
         if e.get("passwordauthentication") == "yes" or e.get("kbdinteractiveauthentication") == "yes":
             findings.append("Проверьте парольный или интерактивный вход SSH")
-        for name, enabled in s.get("password_users", {}).items():
-            if enabled:
-                findings.append(f"Разрешён вход по SSH с паролем для {name}")
+        for name in s.get("password_users", {}):
+            permitted = [str(p) for p in ports if password_status(name, effective(name, p)) == "разрешён"]
+            if permitted:
+                findings.append(f"Разрешён вход по SSH с паролем для {name}, порты " + ", ".join(permitted))
         if effective("root", port).get("permitrootlogin") == "yes":
             findings.append("Root без отдельного ограничения метода входа")
         validate_access(s, ports)
@@ -3068,8 +3296,9 @@ def audit():
         print(out("ufw", "status", "verbose"))
         if "IPV6=yes" not in Path("/etc/default/ufw").read_text():
             findings.append("Проверьте охват IPv6 в UFW")
-    if not active("fail2ban.service") or cmd("fail2ban-client", "status", "sshd", optional=True).returncode:
-        findings.append("Нет активной защиты sshd в Fail2ban")
+    status, _ = ban_status()
+    if status != "активен":
+        findings.append("Fail2ban для SSH: " + status)
     for key, expected in load(STATE).get("tcp", {}).get("targets", {}).items():
         if kernel_value(key) != expected:
             findings.append(f"TCP: ожидается {key} = {expected}. Проверьте пункт 10 и файлы sysctl.")
@@ -3109,8 +3338,12 @@ def ping_menu():
 
 
 def ping_action(ping):
-    if ufw_on() and ping_status() == ("разрешён" if ping else "заблокирован"):
-        print("Изменения не требуются.")
+    desired = "разрешён" if ping else "заблокирован"
+    if ufw_on() and ping_status() == desired:
+        if all(value == desired for _, value in ping_values(True)):
+            print("Изменения не требуются.")
+        else:
+            print("В файлах UFW уже задано выбранное значение. Проверьте действующие правила IPv4 и IPv6.")
     else:
         apply_plan(load(STATE), ping=ping)
 
