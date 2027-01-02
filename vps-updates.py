@@ -19,10 +19,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 MENU_API = 2
 PREVIOUS_MODULES = {
+    "4eacbe279c20429bffdf810074435f3b7850b94725b73f052f786d27344e69e8",  # 1.3.2
     "b3de83d2cf113da4f75d1dbe5c360bb5785341e9c70b5b5b6511ddbc9d551a3d",  # 1.3.1
     "437c671867ffc85ca3373f0644f6e01429047c2a12dc01253a0df494e455a6c0",  # 1.3.0
     "6e97154926aa2c4026642f9658e5028d1eb918e4d5acf2a26b35f4bebc7364b5",  # 1.2.0
@@ -68,8 +70,10 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def command(*args, capture=False, check=True, weekly=False):
+def command(*args, capture=False, check=True, weekly=False, zone=None):
     env = os.environ.copy()
+    if zone:
+        env["TZ"] = zone
     if weekly:
         env["APT_CONFIG"] = str(WEEKLY)
     result = subprocess.run(args, env=env, text=True, stdout=subprocess.PIPE if capture else None,
@@ -182,19 +186,44 @@ def parse_clock(text, index, done):
     return minute
 
 
+def schedule_zone(name):
+    if name is None:
+        return None
+    require(isinstance(name, str) and len(name) <= 100 and
+            re.fullmatch(r"(?:[a-zA-Z0-9_+-]+/)*[a-zA-Z0-9_+-]+", name)
+            and not name.startswith(("posix/", "right/")) and name not in ("localtime", "posixrules"),
+            "Укажите часовой пояс, например Europe/Moscow.")
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise RuntimeError("Часовой пояс отсутствует в базе tzdata.") from None
+
+
+def schedule_now(plan):
+    return dt.datetime.now(schedule_zone(plan.get("timezone")))
+
+
+def calendar(plan, hour):
+    return f"*-*-* {hour}:00" + (" " + plan["timezone"] if plan.get("timezone") else "")
+
+
 def decode_schedule(raw):
-    require(isinstance(raw, dict) and set(raw) == set(DEFAULTS), "Неверный набор параметров расписания.")
+    require(isinstance(raw, dict) and set(raw) - {"timezone"} == set(DEFAULTS), "Неверный набор параметров расписания.")
     minutes = []
     for i, key in enumerate(ORDER):
         require(isinstance(raw[key], str), f"Неверное время: {key}")
         minutes.append(parse_clock(raw[key], i, minutes))
     delay = raw["boot_minutes"]
     require(type(delay) is int and 1 <= delay < DAY, "Для проверки после загрузки введите от 1 до 1439 минут.")
-    return dict(zip(ORDER, minutes), boot_minutes=delay)
+    plan = dict(zip(ORDER, minutes), boot_minutes=delay)
+    if raw.get("timezone") is not None:
+        schedule_zone(raw["timezone"])
+        plan["timezone"] = raw["timezone"]
+    return plan
 
 
 def encode_schedule(plan):
-    return {**{k: entry_label(plan[k]) for k in ORDER}, "boot_minutes": plan["boot_minutes"]}
+    return {**plan, **{k: entry_label(plan[k]) for k in ORDER}}
 
 
 def load_schedule():
@@ -210,6 +239,8 @@ def jobs(plan):
 def show_schedule(plan, states=None):
     zone = output("timedatectl", "show", "-p", "Timezone", "--value", check=False)
     print(f"Время VPS · {zone or Path('/etc/localtime').resolve()} · {dt.datetime.now().astimezone():%d.%m.%Y %H:%M %Z %z}")
+    if plan.get("timezone"):
+        print(f"Время расписания · {plan['timezone']} · {schedule_now(plan):%d.%m.%Y %H:%M %Z %z}")
     for key, label in zip(ORDER, LABELS):
         suffix = " (следующий день)" if plan[key] >= DAY else ""
         saved = clock_label(plan[key]) + suffix
@@ -219,7 +250,7 @@ def show_schedule(plan, states=None):
         timer = TIMERS[ACTIONS.index(key)]
         if states[timer][1] == "active":
             try:
-                when = next_timer_time(timer)
+                when = next_timer_time(timer, plan.get("timezone"))
             except (OSError, RuntimeError):
                 when = None
             value = when or "не удалось определить"
@@ -282,6 +313,8 @@ def edit_schedule(current):
     show_schedule(current)
     print("ЧЧ:ММ или целый час. Enter — оставить, < — назад, ! — отменить.")
     print("Для перехода через полночь укажите + перед первым временем нового дня, например +00:15.")
+    zone = current.get("timezone")
+    print("На первом шаге введите z для смены пояса расписания. Время Ubuntu не изменится.")
     times = [entry_label(current[k]) for k in ORDER]
     delay = current["boot_minutes"]
     done = []
@@ -293,6 +326,18 @@ def edit_schedule(current):
         value = read_answer(f"{title} [{default}]") or default
         if value == "!":
             return None
+        if not i and value.lower() == "z":
+            new = read_answer(f"Пояс расписания, например Europe/Moscow, 0 — время VPS [{zone or 'VPS'}]")
+            if new == "!":
+                return None
+            if new and new != "<":
+                try:
+                    schedule_zone(None if new == "0" else new)
+                    zone = None if new == "0" else new
+                    print("Время расписания ·", zone or "VPS")
+                except RuntimeError as error:
+                    print(error)
+            continue
         if value == "<":
             if done:
                 done.pop()
@@ -316,7 +361,7 @@ def edit_schedule(current):
                               f"Укажите другое время, например {entry_label(example)}, или нажмите <.")
                 continue
             require(re.fullmatch(r"[0-9]{1,4}", value), "Нужна задержка в целых минутах.")
-            plan = decode_schedule(dict(zip(ORDER, times), boot_minutes=int(value)))
+            plan = decode_schedule(dict(zip(ORDER, times), boot_minutes=int(value), timezone=zone))
             delay = plan["boot_minutes"]
         except (ValueError, RuntimeError) as error:
             print("Исправьте ввод:", error)
@@ -370,7 +415,7 @@ def files(plan=None):
             service = SYSTEM / (SERVICES[i] + ".d") / "zz-vps-updates.conf"
         description = f"[Unit]\nDescription=VPS updates - {action}\n" if custom else ""
         data[timer] = (description + "[Timer]\nOnCalendar=\n"
-                       + f"OnCalendar=*-*-* {hour}:00\nRandomizedDelaySec=0\nAccuracySec=1s\n"
+                       + f"OnCalendar={calendar(plan, hour)}\nRandomizedDelaySec=0\nAccuracySec=1s\n"
                        + (f"OnBootSec={plan['boot_minutes']}min\nPersistent=true\n" if guard else "Persistent=false\n")
                        + ("\n[Install]\nWantedBy=timers.target\n" if custom else ""))
         data[service] = (description + "[Service]\nType=oneshot\nExecStart=\n"
@@ -440,7 +485,8 @@ def verify_loaded(plan):
         settings = output("systemctl", "show", "-p", "TimersCalendar", "-p", "Persistent",
                           "-p", "RandomizedDelayUSec", timer)
         expected = "yes" if action == "guard" else "no"
-        require(settings.count("OnCalendar=") == 1 and f"OnCalendar=*-*-* {hour}:00" in settings
+        require(settings.count("OnCalendar=") == 1 and re.search(
+                    r"OnCalendar=" + re.escape(calendar(plan, hour)) + r"(?=\s*[;}\n]|\s*$)", settings)
                 and f"Persistent={expected}" in settings and "RandomizedDelayUSec=0" in settings,
                 f"Расписание {timer} переопределено. Проверьте systemctl cat {timer}")
         start = output("systemctl", "show", "-p", "ExecStart", "--value", service)
@@ -514,8 +560,38 @@ def reset_markers():
         (RUNTIME / name).unlink(missing_ok=True)
 
 
+APT_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock",
+             "/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock")
+
+
+def apt_busy():
+    for unit in SERVICES[:2]:
+        if output("systemctl", "show", "-p", "ActiveState", "--value", unit,
+                  check=False) not in ("inactive", "failed", ""):
+            return unit
+    for name in APT_LOCKS:
+        try:
+            with open(name, "rb") as f:
+                fcntl.lockf(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            continue
+        except BlockingIOError:
+            return name
+    return None
+
+
+def wait_apt():
+    deadline = time.monotonic() + 600
+    while busy := apt_busy():
+        remaining = int(deadline - time.monotonic() + .999)
+        require(remaining > 0, f"APT занят более 10 минут ({busy}). Повторите позже.")
+        print(f"Ожидание APT ({busy}) · осталось {remaining//60:02}:{remaining%60:02}", flush=True)
+        time.sleep(min(5, remaining))
+
+
 def idle():
-    for service in SERVICES:
+    wait_apt()
+    for service in SERVICES[2:]:
         state = output("systemctl", "show", "-p", "ActiveState", "--value", service, check=False)
         require(state in ("inactive", "failed", ""), f"Занята служба {service}")
     require(not Path("/run/systemd/shutdown/scheduled").exists(), "Уже назначена перезагрузка или остановка.")
@@ -599,7 +675,7 @@ def marker(path):
 def refresh(plan=None):
     if plan is None:
         plan = load_schedule()
-    cycle = cycle_date(plan, dt.datetime.now())
+    cycle = cycle_date(plan, schedule_now(plan))
     stamp = RUNTIME / "refresh"
     stamp.unlink(missing_ok=True)
     command("apt-get", "-o", "APT::Update::Error-Mode=any", "-o", "Acquire::Retries=3", "update")
@@ -624,7 +700,7 @@ def clean_cache():
 def upgrade(codename):
     (RUNTIME / "success").unlink(missing_ok=True)
     plan = load_schedule()
-    now = dt.datetime.now()
+    now = schedule_now(plan)
     cycle = cycle_date(plan, now)
     require(upgrade_window(plan, now), f"Вне окна установки. Начало в {clock_label(plan['upgrade'])}.")
     if marker(RUNTIME / "refresh") != cycle.isoformat():
@@ -635,7 +711,7 @@ def upgrade(codename):
     last = STATE / "week"
     weekly = marker(last) != week
     apt_policy(weekly, codename)
-    current = dt.datetime.now()
+    current = schedule_now(plan)
     require(cycle_date(plan, current) == cycle and upgrade_window(plan, current), "Окно установки закончилось")
     log("Запуск unattended-upgrade" + (" с обычными обновлениями Ubuntu" if weekly else " для безопасности"))
     command("/usr/bin/unattended-upgrade", weekly=weekly)
@@ -646,7 +722,10 @@ def upgrade(codename):
     atomic(RUNTIME / "success", cycle.isoformat().encode())
     # This is informational only. Reboot authorization always stays in /run.
     try:
-        completed = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        finished = schedule_now(plan)
+        if finished.tzinfo is None:
+            finished = finished.astimezone()
+        completed = finished.isoformat(timespec="seconds")
         atomic(STATE / "last-success", completed.encode())
     except OSError as error:
         log(f"Не удалось сохранить время успешного цикла: {error}")
@@ -685,7 +764,7 @@ def reboot():
         log("Перезагрузка не нужна")
         return
     plan = load_schedule()
-    if not reboot_allowed(plan, dt.datetime.now()):
+    if not reboot_allowed(plan, schedule_now(plan)):
         log("Перезагрузка отложена: нет успешной проверки в текущем цикле или время вне окна")
         return
     require(not Path("/run/systemd/shutdown/scheduled").exists(), "Остановка уже назначена")
@@ -706,11 +785,10 @@ def reboot():
             log("Перезагрузка пропущена. Не завершён откат настроек безопасности.")
             return
         # POSIX locks, not flock: APT and dpkg use fcntl. Never delete their lock files.
-        for path in ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock",
-                     "/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock"):
+        for path in APT_LOCKS:
             f = stack.enter_context(open(path, "a+b"))
             fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        require(reboot_allowed(plan, dt.datetime.now()) and Path("/run/reboot-required").exists(),
+        require(reboot_allowed(plan, schedule_now(plan)) and Path("/run/reboot-required").exists(),
                 "Условия изменились")
         log("Ubuntu запрашивает перезагрузку. Передаю запрос systemd")
         command("systemctl", "--no-block", "reboot")
@@ -776,15 +854,15 @@ def timer_label(enabled, active):
     return state
 
 
-def next_timer_time(timer):
-    raw = output("systemctl", "show", "-p", "NextElapseUSecRealtime", "--value", timer)
+def next_timer_time(timer, zone=None):
+    raw = output("systemctl", "show", "-p", "NextElapseUSecRealtime", "--value", timer, zone=zone)
     match = re.search(r"\d{4}-(\d\d)-(\d\d) (\d\d:\d\d):\d\d", raw)
     return f"{match[2]}.{match[1]} {match[3]}" if match else None
 
 
-def timer_report(timer, service):
+def timer_report(timer, service, zone=None):
     state = timer_label(*timer_state(timer))
-    when = next_timer_time(timer)
+    when = next_timer_time(timer, zone)
     result = output("systemctl", "show", "-p", "Result", "--value", service)
     issues = []
     if state != "Активен":
@@ -812,12 +890,17 @@ def report(codename):
         errors.append("Не найдена программа unattended-upgrade.")
     print("Пакет unattended-upgrades:", "установлен" if installed else "не найден")
     heading("Таймеры и ближайшие запуски")
+    zone = None
+    with contextlib.suppress(ValueError, OSError, RuntimeError):
+        zone = load_schedule().get("timezone")
+    if zone:
+        report_field("Часовой пояс расписания", zone)
     count = 0
     labels = ("Проверка таймеров", "Обновление списков", "Установка обновлений", "Перезагрузка")
     for key, label in zip(ORDER, labels):
         index = ACTIONS.index(key)
         try:
-            state, when, issues = timer_report(TIMERS[index], SERVICES[index])
+            state, when, issues = timer_report(TIMERS[index], SERVICES[index], zone)
             errors.extend(issues)
             count += state == "Активен"
         except (OSError, RuntimeError) as error:
@@ -892,7 +975,8 @@ def acquire_lock(lock, action):
     if action == "_guard":
         fcntl.flock(lock, fcntl.LOCK_EX)
         return
-    deadline = time.monotonic() + (0 if action.startswith("_") else 30)
+    timeout = 600 if action in ("install", "schedule") else 30
+    deadline = time.monotonic() + (0 if action.startswith("_") else timeout)
     warned = False
     while True:
         try:
@@ -902,9 +986,39 @@ def acquire_lock(lock, action):
             require(time.monotonic() < deadline,
                     "Выполняется другое задание автообновлений. Повторите после его завершения.")
             if not warned:
-                print("Жду завершения фоновой задачи до 30 секунд…", flush=True)
+                print(f"Жду завершения фоновой задачи до {timeout} секунд…", flush=True)
                 warned = True
             time.sleep(0.25)
+
+
+def profile_plan(options):
+    require(not PENDING.exists(), "Незавершённая операция автообновлений. Откройте 15 → 7.")
+    installed = APP.is_file()
+    if installed:
+        require(SCHEDULE.is_file() and BACKUPS.is_file(), "Проверьте установку модуля в 15 → 2.")
+        current = APP.read_bytes()
+        require(current == Path(__file__).read_bytes() or hashlib.sha256(current).hexdigest() in PREVIOUS_MODULES,
+                "Неизвестная версия VPS Updates. Проверьте раздел 16.")
+    if options.get("enabled") is False:
+        require(set(options) == {"enabled"}, "При отключении модуля уберите параметры расписания.")
+        return "original" if installed else "skip", None
+    require(installed or options.get("enabled"), "Для установки укажите updates.enabled = true.")
+    raw = encode_schedule(load_schedule())
+    for key, value in options.items():
+        if key != "enabled":
+            raw["guard" if key == "check" else key] = value
+    return "install", decode_schedule(raw)
+
+
+def apply_profile(options, expected):
+    codename = os_check()
+    private_dir(RUNTIME)
+    with (RUNTIME / "lock").open("a") as lock:
+        acquire_lock(lock, "install")
+        action, plan = profile_plan(options)
+        require((action, plan) == expected, "Расписание изменилось. Повторите проверку.")
+        if action != "skip":
+            configure(action, codename, plan)
 
 
 def main():
